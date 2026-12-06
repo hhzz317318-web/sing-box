@@ -1,3 +1,21 @@
+# 一键安装
+
+以下命令已填写本机的订阅域名 `sub.hsys.cc.cd` 和 VPS 公网 IP `154.12.46.85`，适用于全新服务器。
+
+在 VPS 的 **root 终端**执行。命令会安装依赖，并配置 sing-box、Caddy 和 HTTPS 订阅；请先在防火墙与安全组放行 **TCP 80、443**，节点端口按安装输出放行。
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --subscription-domain sub.hsys.cc.cd --subscription-address 154.12.46.85
+```
+
+安装完成后，运行以下命令查看四类客户端的订阅链接：
+
+```bash
+sb sub urls
+```
+
+已有 233boy 安装时，请按[迁移说明](docs/subscription.md#迁移已有的-233boy-脚本)操作；用于其他 VPS 时，请替换域名和 IP。
+
 # 本仓库扩展
 
 基于 233boy/sing-box，增加同一台 VPS 的本机节点聚合订阅，面向 v2rayN、Shadowrocket、Clash Verge/Mihomo 和 sing-box。
