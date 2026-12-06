@@ -16,6 +16,8 @@ import sys
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 from fixtures import fixture
@@ -108,6 +110,33 @@ def running_caddy(binary, directory, site, settings, environment):
             local_settings = dict(settings, https_port=port)
             sub.wait_for_https(local_settings, timeout=8, context=context)
 
+            # Reproduce an empty default CA result, including on managed hosts
+            # that inject a CA into every new context. Actual file loading and
+            # the TLS handshake still use the real SSLContext implementation.
+            empty_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            actual_cas = empty_context.get_ca_certs
+            initial_check = True
+            def ca_result():
+                nonlocal initial_check
+                if initial_check:
+                    initial_check = False
+                    return []
+                return actual_cas()
+            paths = SimpleNamespace(cafile=None, capath=None, openssl_capath_env="SUBSCRIPTION_TEST_CA_DIR")
+            with patch.object(empty_context, "get_ca_certs", side_effect=ca_result), \
+                 patch.object(sub.ssl, "create_default_context", return_value=empty_context), \
+                 patch.object(sub.ssl, "get_default_verify_paths", return_value=paths), \
+                 patch.object(sub, "SYSTEM_CA_BUNDLES", (str(certificate),)):
+                recovered = sub.create_subscription_context()
+                assert recovered.get_ca_certs()
+                assert recovered.check_hostname and recovered.verify_mode == ssl.CERT_REQUIRED
+                connection = LoopbackHTTPSConnection(settings["server"], port=port, timeout=3, context=recovered)
+                try:
+                    connection.connect()
+                finally:
+                    connection.close()
+                sub.wait_for_https(local_settings, timeout=3, context=recovered)
+
             # A self-signed/untrusted chain must never count as production success.
             try:
                 sub.wait_for_https(local_settings, timeout=0.2)
@@ -176,7 +205,7 @@ def verify(binaries, root):
     return {"sing-box": run([sing_box, "version"], environment).splitlines()[0],
             "mihomo": run([mihomo, "-v"], environment).splitlines()[0],
             "caddy": run([caddy, "version"], environment).splitlines()[0],
-            "checks": "public IP ACME policy, IPv4/IPv6 HTTPS, certificate trust/IP verification, token routes and rotation"}
+            "checks": "public IP ACME policy, IPv4/IPv6 HTTPS, explicit system CA recovery, certificate trust/IP verification, token routes and rotation"}
 
 
 def main():

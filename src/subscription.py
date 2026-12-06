@@ -29,10 +29,57 @@ CLIENTS = ("v2rayN", "Shadowrocket", "Mihomo", "sing-box")
 SUPPORTED = {"vmess", "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks"}
 ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
 SNI_MARKER = "# Managed by sb sub: default SNI for IP HTTPS"
+SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/var/lib/ca-certificates/ca-bundle.pem",
+)
 
 
 class SubscriptionError(Exception):
     pass
+
+
+def create_subscription_context():
+    """Use system trust without treating lazily loaded capath CAs as missing."""
+    context = ssl.create_default_context()
+    if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+        raise SubscriptionError("HTTPS 必须启用证书链和地址校验")
+    if context.get_ca_certs():
+        return context
+    paths = ssl.get_default_verify_paths()
+    # Some distro/Python builds have different compiled-in OpenSSL paths.
+    # Explicitly try the real system bundle when the default context is empty.
+    candidates = [paths.cafile, *SYSTEM_CA_BUNDLES]
+    for filename in dict.fromkeys(name for name in candidates if name):
+        path = Path(filename)
+        if not path.is_file():
+            continue
+        try:
+            context.load_verify_locations(cafile=str(path))
+        except (OSError, ssl.SSLError):
+            continue
+        if context.get_ca_certs():
+            return context
+    # OpenSSL capath certificates are loaded on demand during the handshake.
+    # The later HTTPS check still verifies the actual certificate chain and IP.
+    directories = [paths.capath]
+    configured = os.environ.get(paths.openssl_capath_env)
+    if configured:
+        directories.extend(configured.split(os.pathsep))
+    for dirname in dict.fromkeys(name for name in directories if name):
+        try:
+            if any(re.fullmatch(r"[0-9a-fA-F]{8}\.[0-9]+", file.name) and file.is_file()
+                   for file in Path(dirname).iterdir()):
+                context.load_verify_locations(capath=dirname)
+                return context
+        except OSError:
+            continue
+    raise SubscriptionError(
+        "未找到可用的系统 CA 根证书；请运行 update-ca-certificates 后重试。"
+        "Python 默认 CA 文件=" + str(paths.cafile) + "，CA 目录=" + str(paths.capath))
 
 
 def json_text(value):
@@ -567,7 +614,7 @@ def require_caddy_version(args):
 
 def wait_for_https(settings, timeout=180, context=None):
     server = public_ip(settings["server"])
-    context = context or ssl.create_default_context()
+    context = context or create_subscription_context()
     if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
         raise SubscriptionError("HTTPS 检查必须验证证书链和 IP 地址")
     deadline = time.monotonic() + timeout
@@ -684,7 +731,7 @@ def main():
         setup.add_argument("--server", required=True)
         setup.add_argument("--https-port", type=int, default=443)
         setup.add_argument("--reader-user", default="root")
-    for command in ("refresh", "urls", "status", "reset-token", "disable", "check-caddy"):
+    for command in ("refresh", "urls", "status", "reset-token", "disable", "check-caddy", "check-ca"):
         commands.add_parser(command)
     args = parser.parse_args()
     try:
@@ -694,6 +741,9 @@ def main():
             return 0
         if args.command == "check-caddy":
             require_caddy_version(args)
+            return 0
+        if args.command == "check-ca":
+            create_subscription_context()
             return 0
         with locked(args.settings):
             if args.command == "setup":

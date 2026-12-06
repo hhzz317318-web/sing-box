@@ -22,6 +22,8 @@ sb sub urls
 
 订阅下载无需域名或 DNS 解析，链接以 `https://公网IP/` 开头。详细前提、端口及迁移说明见[本机订阅说明](docs/subscription.md)。
 
+旧版安装出现“订阅依赖检查失败”时，请使用上面的升级命令获取 v1.23 的 Python CA 加载修复；详见[依赖检查排查](docs/subscription.md#安装时报订阅依赖检查失败)。
+
 # 本仓库扩展
 
 基于 233boy/sing-box，增加同一台 VPS 的本机节点聚合订阅，面向 v2rayN、Shadowrocket、Clash Verge/Mihomo 和 sing-box。

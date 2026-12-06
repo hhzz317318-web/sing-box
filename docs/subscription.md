@@ -54,9 +54,9 @@ Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
 
 ```bash
 sha256sum -c code.tar.gz.sha256
-mkdir -p sing-box-v1.22
-tar -xzf code.tar.gz -C sing-box-v1.22
-cd sing-box-v1.22
+mkdir -p sing-box-v1.23
+tar -xzf code.tar.gz -C sing-box-v1.23
+cd sing-box-v1.23
 bash install.sh -l
 ```
 
@@ -99,6 +99,28 @@ Caddy 持续运行时会自动管理续期，不需要额外的 cron 任务；�
 节点安装已完成时仍保留节点；修复端口或证书问题后运行 `sb sub setup` 重试。
 可用 `journalctl -u caddy`（systemd）或对应 OpenRC 日志排查证书签发失败。
 
+## 安装时报“订阅依赖检查失败”
+
+旧版可能在 `python3` 和 `ca-certificates` 已安装时仍报告失败：Python 的默认 CA 路径可能与系统证书包不同，也可能使用按需加载的 CA 目录。
+从 v1.23 起，预检会尝试显式加载系统证书包，兼容 CA 目录延迟加载；依赖安装后会运行系统 CA 更新工具。
+证书链和 IP 地址仍须在实际 HTTPS 握手中通过校验。
+
+已有节点时，在 VPS 的 root 终端执行以下命令。它会备份并更新脚本、保留节点，然后重新配置订阅；该过程会安装依赖并可能重启 Caddy：
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script
+```
+
+仍失败时，查看错误中的 CA 路径，并执行下面的只读检查；请保留完整输出供排查：
+
+```bash
+python3 -c 'import ssl,sys; print(sys.version); print(ssl.get_default_verify_paths()); print("loaded_ca =", len(ssl.create_default_context().get_ca_certs()))'
+python3 /etc/sing-box/sh/src/subscription.py check-ca
+```
+
+`loaded_ca = 0` 单独不能证明系统缺少根证书；`check-ca` 使用订阅模块的实际加载逻辑。
+系统证书包损坏时，需要先用系统包管理器修复 `ca-certificates`。无需关闭 TLS 验证或改用 HTTP。
+
 ## 四类客户端
 
 | 客户端 | 链接结尾 | 内容 |
@@ -138,7 +160,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/verify_native.py --download-tools
 ```
 
-单元与 Linux Bash 测试覆盖 IP 检测回退、迁移、凭据隔离、证书就绪检查和配置回滚。
+单元与 Linux Bash 测试覆盖 IP 检测回退、迁移、凭据隔离、CA 路径异常及延迟加载、依赖修复、证书就绪检查和配置回滚。
 官方内核验证包括真实 Caddy 配置中的 ACME IP/shortlived 策略、IPv4/IPv6 HTTPS、正确证书信任、错误 IP/不受信任证书拒绝、路径隔离和令牌撤销。
 回环 HTTPS 使用只存在于临时目录的测试 CA，不安装到系统信任库，也不向公共 CA 申请测试证书。
 可通过 `--sing-box`、`--mihomo`、`--caddy` 指定已有二进制。

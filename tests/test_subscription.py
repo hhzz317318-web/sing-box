@@ -7,6 +7,7 @@ import json
 from io import StringIO
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import ssl
 import sys
@@ -302,6 +303,59 @@ class SubscriptionTests(unittest.TestCase):
 
 
 class HTTPSVerificationTests(unittest.TestCase):
+    def empty_context(self):
+        context = Mock(spec=ssl.SSLContext)
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.get_ca_certs.return_value = []
+        return context
+
+    def empty_paths(self, capath=None):
+        return SimpleNamespace(cafile=None, capath=capath, openssl_capath_env="SUBSCRIPTION_TEST_CA_DIR")
+
+    def test_system_ca_file_is_explicitly_loaded_when_defaults_are_empty(self):
+        context = self.empty_context()
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "ca-bundle.pem"
+            bundle.write_text("fixture CA data", encoding="ascii")
+            def load_bundle(**kwargs):
+                self.assertEqual(kwargs, {"cafile": str(bundle)})
+                context.get_ca_certs.return_value = [{"subject": "fixture"}]
+            context.load_verify_locations.side_effect = load_bundle
+            with patch.object(sub.ssl, "create_default_context", return_value=context), \
+                 patch.object(sub.ssl, "get_default_verify_paths", return_value=self.empty_paths()), \
+                 patch.object(sub, "SYSTEM_CA_BUNDLES", (str(bundle),)):
+                self.assertIs(sub.create_subscription_context(), context)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_hashed_ca_directory_is_valid_even_before_lazy_certificates_load(self):
+        context = self.empty_context()
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "01234567.0").write_text("lazy CA fixture", encoding="ascii")
+            with patch.object(sub.ssl, "create_default_context", return_value=context), \
+                 patch.object(sub.ssl, "get_default_verify_paths", return_value=self.empty_paths(directory)), \
+                 patch.object(sub, "SYSTEM_CA_BUNDLES", ()):
+                self.assertIs(sub.create_subscription_context(), context)
+            context.load_verify_locations.assert_called_once_with(capath=directory)
+            self.assertEqual(context.get_ca_certs(), [])
+
+    def test_missing_ca_source_reports_paths_and_repair_command(self):
+        context = self.empty_context()
+        with patch.object(sub.ssl, "create_default_context", return_value=context), \
+             patch.object(sub.ssl, "get_default_verify_paths", return_value=self.empty_paths()), \
+             patch.object(sub, "SYSTEM_CA_BUNDLES", ()), \
+             patch.dict(sub.os.environ, {}, clear=True):
+            with self.assertRaisesRegex(sub.SubscriptionError, "update-ca-certificates"):
+                sub.create_subscription_context()
+
+    def test_ca_preflight_never_accepts_disabled_verification(self):
+        context = self.empty_context()
+        context.check_hostname = False
+        with patch.object(sub.ssl, "create_default_context", return_value=context):
+            with self.assertRaises(sub.SubscriptionError):
+                sub.create_subscription_context()
+
     def test_disabling_certificate_or_ip_verification_is_rejected(self):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
