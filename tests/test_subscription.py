@@ -228,6 +228,24 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count("https://" + PUBLIC_IP + "/sub/"), 4)
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.args.conf_dir.glob("*.json")})
 
+    def test_cancelling_certificate_wait_restores_previous_configuration(self):
+        _, site = self.prepare_old_deployment()
+        original_site = site.read_text(encoding="utf-8")
+        caddyfile = self.args.caddy_dir / "Caddyfile"
+        original_caddyfile = caddyfile.read_text(encoding="utf-8")
+        changed = dict(self.settings, token="b" * 64)
+        def cancel_wait(*args):
+            self.assertEqual(json.loads(self.args.settings.read_text(encoding="utf-8")), self.settings)
+            raise KeyboardInterrupt
+        self.mock_tls.side_effect = cancel_wait
+        restart = Mock()
+        with patch.object(sub.subprocess, "run"), self.assertRaisesRegex(sub.SubscriptionError, "操作已取消"):
+            sub.apply_settings(self.args, changed, restart)
+        self.assertEqual(restart.call_count, 2)
+        self.assertEqual(site.read_text(encoding="utf-8"), original_site)
+        self.assertEqual(caddyfile.read_text(encoding="utf-8"), original_caddyfile)
+        self.assertEqual(json.loads(self.args.settings.read_text(encoding="utf-8")), self.settings)
+
     def test_legacy_links_remain_readable_until_explicit_migration(self):
         with redirect_stdout(StringIO()) as output:
             sub.print_urls(dict(self.settings, version=1, domain="sub.old.example"))

@@ -631,15 +631,15 @@ def apply_settings(args, settings, restart=restart_caddy):
             site.unlink(missing_ok=True)
         subprocess.run([str(args.caddy_binary), "validate", "--config", str(caddyfile), "--adapter", "caddyfile"],
                        check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        atomic_write(args.settings, json_text(settings))
         restarted = True
         restart(args)
         if settings["enabled"]:
             wait_for_https(settings, getattr(args, "certificate_timeout", 180))
+        atomic_write(args.settings, json_text(settings))
         if not settings["enabled"]:
             for name in FILES:
                 (args.output_dir / name).unlink(missing_ok=True)
-    except (OSError, subprocess.SubprocessError, SubscriptionError) as error:
+    except (OSError, subprocess.SubprocessError, SubscriptionError, KeyboardInterrupt) as error:
         prepare_output_directory(args, old_settings)
         for path, text in previous.items():
             if text is None:
@@ -651,7 +651,7 @@ def apply_settings(args, settings, restart=restart_caddy):
                 restart(args)
             except (OSError, subprocess.SubprocessError):
                 raise SubscriptionError("Caddy 启动失败，文件已恢复；请检查 Caddy 服务状态") from None
-        reason = str(error) if isinstance(error, SubscriptionError) else "Caddy 配置检查或启动失败"
+        reason = "操作已取消" if isinstance(error, KeyboardInterrupt) else str(error) if isinstance(error, SubscriptionError) else "Caddy 配置检查或启动失败"
         raise SubscriptionError(reason + "；已恢复此前订阅配置") from error
     return report
 
