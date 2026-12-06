@@ -61,6 +61,40 @@ subscription_setup
         self.assertIn("--server\n" + PUBLIC_IP + "\n", result.stdout)
         self.assertNotIn("--domain", result.stdout)
 
+    @unittest.skipUnless(Path("/etc/ssl/certs/ca-certificates.crt").is_file(), "Debian/Ubuntu CA bundle")
+    def test_dependency_check_recovers_from_wrong_python_default_ca_paths(self):
+        result = self.run_shell('''
+mkdir -p "$is_core_dir/empty-ca"
+export SSL_CERT_FILE="$is_core_dir/missing-ca.pem"
+export SSL_CERT_DIR="$is_core_dir/empty-ca"
+"$sub_python" -c 'import ssl; assert not ssl.create_default_context().get_ca_certs()' || exit 99
+cmd=/bin/false
+subscription_python
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("安装本地订阅", result.stdout)
+
+    @unittest.skipUnless(shutil.which("update-ca-certificates"), "CA update utility")
+    def test_existing_ca_package_is_rebuilt_before_second_check(self):
+        result = self.run_shell('''
+cmd=apt-get
+apt-get() { return 0; }
+update-ca-certificates() { touch "$is_core_dir/ca-rebuilt"; }
+subscription_run() { [[ $1 == check-ca && -f $is_core_dir/ca-rebuilt ]]; }
+subscription_python
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_package_installation_failure_has_an_explicit_error(self):
+        result = self.run_shell('''
+cmd=apt-get
+apt-get() { return 7; }
+subscription_run() { return 1; }
+subscription_python
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("依赖安装失败", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

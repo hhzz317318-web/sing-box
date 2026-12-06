@@ -14,7 +14,7 @@ subscription_python() {
             echo "本机订阅需要 Python 3.9 或更新版本。" >&2
             return 1
         }
-        python3 -c 'import ssl,sys; sys.exit(not ssl.create_default_context().get_ca_certs())' && return 0
+        subscription_run check-ca >/dev/null 2>&1 && return 0
     fi
     echo "安装本地订阅所需的 Python 3 与 CA 根证书..."
     case $cmd in
@@ -24,8 +24,18 @@ subscription_python() {
     *apk) apk add python3 ca-certificates ;;
     *) return 1 ;;
     esac
-    python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' && \
-        python3 -c 'import ssl,sys; sys.exit(not ssl.create_default_context().get_ca_certs())'
+    local sub_package_status=$?
+    [[ $sub_package_status == 0 ]] || { echo "Python 或 CA 证书依赖安装失败。" >&2; return 1; }
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
+        echo "本机订阅需要 Python 3.9 或更新版本。" >&2
+        return 1
+    }
+    if [[ $(type -P update-ca-certificates) ]]; then
+        update-ca-certificates || { echo "更新系统 CA 根证书失败。" >&2; return 1; }
+    elif [[ $(type -P update-ca-trust) ]]; then
+        update-ca-trust extract || { echo "更新系统 CA 根证书失败。" >&2; return 1; }
+    fi
+    subscription_run check-ca
 }
 
 subscription_run() {
@@ -71,9 +81,12 @@ subscription_detect_ip() {
 }
 
 subscription_setup() {
+    echo "检查 Python 与系统 CA 根证书..."
     subscription_python || { echo "订阅依赖检查失败。" >&2; return 1; }
+    echo "订阅依赖检查通过。"
     [[ $# -le 2 ]] || { echo "用法: sb sub setup [公网IP] [HTTPS端口]，不再需要域名。" >&2; return 1; }
     local sub_server=$1 sub_port=${2:-$is_https_port} sub_reader=root
+    [[ $sub_server ]] || echo "正在自动识别公网 IP..."
     [[ $sub_server ]] || sub_server=$(subscription_detect_ip) || return 1
     subscription_run validate-input --server "$sub_server" --https-port "$sub_port" || return 1
 
@@ -88,7 +101,7 @@ subscription_setup() {
             return 1
         fi
         get install-caddy
-        [[ -x $is_caddy_bin ]] || return 1
+        [[ -x $is_caddy_bin ]] || { echo "未找到可执行的 Caddy，请检查下载与安装结果。" >&2; return 1; }
         load caddy.sh
         caddy_config new
     fi
