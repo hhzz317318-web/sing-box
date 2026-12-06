@@ -30,10 +30,13 @@ def download_tools(directory):
     packages = (("SagerNet/sing-box", "sing-box-{version}-linux-amd64.tar.gz", "sing-box"),
                 ("MetaCubeX/mihomo", "mihomo-linux-amd64-compatible-{tag}.gz", "mihomo"),
                 ("caddyserver/caddy", "caddy_{version}_linux_amd64.tar.gz", "caddy"))
+    api_headers = {"User-Agent": "local-subscription-tests"}
+    if os.environ.get("GH_TOKEN"):
+        api_headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
     binaries = []
     for repo, pattern, name in packages:
         with urlopen(Request("https://api.github.com/repos/" + repo + "/releases/latest",
-                             headers={"User-Agent": "local-subscription-tests"}), timeout=30) as response:
+                             headers=api_headers), timeout=30) as response:
             release = json.load(response)
         filename = pattern.format(version=release["tag_name"].lstrip("v"), tag=release["tag_name"])
         asset = next(a for a in release["assets"] if a["name"] == filename)
