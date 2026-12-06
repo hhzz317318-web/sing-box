@@ -70,8 +70,8 @@ is_conf_dir=$is_core_dir/conf
 is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
-is_sh_repo=$author/$is_core
-is_pkg="wget tar bash"
+is_sh_repo=hhzz317318-web/sing-box
+is_pkg="wget tar bash python3"
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
 [[ $cmd =~ apk ]] && is_pkg="$is_pkg gcompat jq"
 is_config_json=$is_core_dir/config.json
@@ -86,10 +86,7 @@ tmp_var_lists=(
 )
 
 # tmp dir
-tmpdir=$(mktemp -u)
-[[ ! $tmpdir ]] && {
-    tmpdir=/tmp/tmp-$RANDOM
-}
+tmpdir=$(mktemp -d) || err "无法创建临时目录"
 
 # set up var
 for i in ${tmp_var_lists[*]}; do
@@ -101,10 +98,10 @@ load() {
     . $is_sh_dir/src/$1
 }
 
-# wget add --no-check-certificate
+# Verify HTTPS certificates when downloading executable code.
 _wget() {
     [[ $proxy ]] && export https_proxy=$proxy
-    wget --no-check-certificate $*
+    wget "$@"
 }
 
 # print a mesage
@@ -131,6 +128,9 @@ show_help() {
     echo -e "  -l, --local-install             本地获取安装脚本, 使用当前目录"
     echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
     echo -e "  -v, --core-version <ver>        自定义 $is_core_name 版本, e.g., -v v1.8.13"
+    echo -e "  --subscription-domain <domain> 安装后启用本机 HTTPS 订阅（需要独立域名）"
+    echo -e "  --subscription-address <addr>  节点公网地址，默认自动获取"
+    echo -e "  --upgrade-script               迁移已有脚本到本仓库，保留节点、密钥与服务配置"
     echo -e "  -h, --help                      显示此帮助界面\n"
 
     exit 0
@@ -193,6 +193,15 @@ download() {
     [[ $link ]] && {
         msg warn "下载 ${name} > ${link}"
         if _wget -t 3 -q -c $link -O $tmpfile; then
+            if [[ $1 == sh ]]; then
+                local sub_expected sub_actual
+                sub_expected=$(_wget -qO- "$link.sha256" | awk '{print $1}')
+                sub_actual=$(sha256sum "$tmpfile" | awk '{print $1}')
+                if [[ ! $sub_expected =~ ^[a-fA-F0-9]{64}$ || $sub_expected != "$sub_actual" ]]; then
+                    msg err "脚本安装包 SHA256 校验失败"
+                    return 1
+                fi
+            fi
             mv -f $tmpfile $is_ok
         fi
     }
@@ -286,6 +295,20 @@ pass_args() {
         -h | --help)
             show_help
             ;;
+        --subscription-domain)
+            [[ $2 ]] || err "--subscription-domain 缺少域名"
+            subscription_domain=$2
+            shift 2
+            ;;
+        --subscription-address)
+            [[ $2 ]] || err "--subscription-address 缺少节点地址"
+            subscription_address=$2
+            shift 2
+            ;;
+        --upgrade-script)
+            upgrade_script=1
+            shift
+            ;;
         *)
             echo -e "\n${is_err} ($@) 为未知参数...\n"
             show_help
@@ -313,13 +336,47 @@ exit_and_del_tmpdir() {
 # main
 main() {
 
+    [[ $# -gt 0 ]] && pass_args "$@"
+    if [[ $upgrade_script ]]; then
+        [[ -d $is_sh_dir && -d $is_conf_dir && -f $is_core_bin ]] || err "未找到可迁移的现有安装"
+        [[ $is_core_file || $is_core_ver ]] && err "脚本迁移不能与内核选项同时使用"
+        install_pkg wget tar bash python3
+        [[ -f $is_pkg_ok ]] || exit_and_del_tmpdir
+        mkdir -p "$tmpdir/staged"
+        if [[ $local_install ]]; then
+            cp -a "$PWD/install.sh" "$PWD/sing-box.sh" "$PWD/src" "$tmpdir/staged/" || exit_and_del_tmpdir
+            for extra_file in LICENSE README.md docs; do
+                [[ ! -e $PWD/$extra_file ]] || cp -a "$PWD/$extra_file" "$tmpdir/staged/" || exit_and_del_tmpdir
+            done
+        else
+            download sh
+            [[ -f $is_sh_ok ]] || exit_and_del_tmpdir
+            tar zxf "$is_sh_ok" -C "$tmpdir/staged" || exit_and_del_tmpdir
+        fi
+        [[ -f $tmpdir/staged/src/subscription.py && -f $tmpdir/staged/src/init.sh ]] || exit_and_del_tmpdir
+        for script_file in "$tmpdir/staged"/*.sh "$tmpdir/staged"/src/*.sh; do
+            bash -n "$script_file" || exit_and_del_tmpdir
+        done
+        script_backup="$is_core_dir/sh-backup-$(date +%Y%m%d%H%M%S)-$RANDOM"
+        cp -a "$is_sh_dir" "$script_backup" || exit_and_del_tmpdir
+        cp -a "$tmpdir/staged/." "$is_sh_dir/" || {
+            cp -a "$script_backup/." "$is_sh_dir/"
+            exit_and_del_tmpdir
+        }
+        chmod +x "$is_sh_dir/sing-box.sh"
+        msg ok "脚本迁移完成，节点与服务配置已保留。备份: $script_backup"
+        if [[ $subscription_domain ]]; then
+            [[ $subscription_address ]] || get_ip
+            "$is_sh_bin" sub setup "$subscription_domain" "${subscription_address:-$ip}" || \
+                warn "订阅未启用，请使用 sb sub setup 重新配置"
+        fi
+        exit_and_del_tmpdir ok
+    fi
+
     # check old version
     [[ -f $is_sh_bin && -d $is_core_dir/bin && -d $is_sh_dir && -d $is_conf_dir ]] && {
         err "检测到脚本已安装, 如需重装请使用${green} ${is_core} reinstall ${none}命令."
     }
-
-    # check parameters
-    [[ $# -gt 0 ]] && pass_args $@
 
     # show welcome msg
     clear
@@ -453,6 +510,14 @@ main() {
     add hy2
     # wait for background tasks (e.g., OpenRC service start)
     wait
+    load subscription.sh
+    if [[ $subscription_domain ]]; then
+        subscription_setup "$subscription_domain" "${subscription_address:-$ip}" || {
+            warn "节点安装完成，但订阅未启用。请使用 sb sub setup 重新配置。"
+        }
+    else
+        echo "本机聚合订阅已集成。运行 sb sub setup 配置四类客户端的订阅链接。"
+    fi
     # remove tmp dir and exit.
     exit_and_del_tmpdir ok
 }

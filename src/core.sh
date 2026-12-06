@@ -44,6 +44,7 @@ mainmenu=(
     "帮助"
     "其他"
     "关于"
+    "本机聚合订阅"
 )
 info_list=(
     "协议 (protocol)"
@@ -693,6 +694,9 @@ uninstall() {
         ask list is_do_uninstall
     else
         ask string y "是否卸载 ${is_core_name}? [y]:"
+    fi
+    if [[ -f $is_sub_settings ]]; then
+        subscription_run disable || return 1
     fi
     manage stop &>/dev/null
     manage disable &>/dev/null
@@ -1670,12 +1674,18 @@ is_main_menu() {
         load help.sh
         about
         ;;
+    11)
+        subscription
+        ;;
     esac
 }
 
 # check prefer args, if not exist prefer args and show main menu
 main() {
     case $1 in
+    sub | subscription)
+        subscription "${@:2}"
+        ;;
     a | add | gen | no-auto-tls)
         [[ $1 == 'gen' ]] && is_gen=1
         [[ $1 == 'no-auto-tls' ]] && is_no_auto_tls=1

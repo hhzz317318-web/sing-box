@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""Local-only subscription export for the 233boy sing-box configuration layout.
+
+No network requests, third-party packages, or server private-key exports.
+"""
+
+import argparse
+import base64
+import contextlib
+import copy
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote, urlencode
+
+
+FILES = ("v2rayn.txt", "shadowrocket.txt", "mihomo.yaml", "sing-box.json")
+CLIENTS = ("v2rayN", "Shadowrocket", "Mihomo", "sing-box")
+SUPPORTED = {"vmess", "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks"}
+
+
+class SubscriptionError(Exception):
+    pass
+
+
+def json_text(value):
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def read_json(path):
+    # Preserve // and /* inside quoted strings, including WS paths and URLs.
+    text = path.read_text(encoding="utf-8-sig")
+    text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/',
+                  lambda match: match[1] if match[1] is not None else " ", text)
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        raise SubscriptionError("JSON 格式无效") from None
+    if not isinstance(value, dict):
+        raise SubscriptionError("配置必须是 JSON 对象")
+    return value
+
+
+def hostname(value, domain_only=False):
+    value = value.strip().removeprefix("[").removesuffix("]")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        try:
+            value = value.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            raise SubscriptionError("地址或域名无效") from None
+        if len(value) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p)
+                                       for p in value.split(".")):
+            raise SubscriptionError("地址只能填写 IP 或域名，不能包含协议、路径或端口")
+        if domain_only and "." not in value:
+            raise SubscriptionError("HTTPS 订阅需要完整域名")
+        return value
+    if domain_only:
+        raise SubscriptionError("HTTPS 订阅请使用独立域名")
+    if address.is_unspecified or address.is_loopback or address.is_multicast:
+        raise SubscriptionError("节点地址不能是通配、回环或组播地址")
+    return str(address)
+
+
+def port_number(value):
+    if isinstance(value, bool):
+        raise SubscriptionError("端口无效")
+    try:
+        port = int(value)
+    except (ValueError, TypeError):
+        raise SubscriptionError("缺少有效端口") from None
+    if not 1 <= port <= 65535:
+        raise SubscriptionError("端口应在 1-65535 之间")
+    return port
+
+
+def atomic_write(path, text, mode=0o600, gid=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".sub-", dir=path.parent)
+    try:
+        os.chmod(name, mode)
+        if gid is not None and hasattr(os, "chown"):
+            os.chown(name, -1, gid)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+@contextlib.contextmanager
+def locked(settings_path):
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(settings_path.parent, 0o700)
+    with (settings_path.parent / ".lock").open("a+b") as stream:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:  # Allows the same generator tests to run on Windows.
+            import msvcrt
+            stream.write(b"0")
+            stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if os.name == "posix":
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            else:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def load_settings(args):
+    if not args.settings.exists():
+        raise SubscriptionError("尚未配置订阅，请运行 sb sub setup")
+    settings = read_json(args.settings)
+    hostname(settings["server"])
+    hostname(settings["domain"], domain_only=True)
+    port_number(settings["https_port"])
+    if not re.fullmatch(r"[a-f0-9]{64}", settings.get("token", "")):
+        raise SubscriptionError("访问令牌无效，请重新配置订阅")
+    return settings
+
+
+def required(data, key):
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise SubscriptionError("缺少必要字段 " + key)
+    return value
+
+
+def transport_host(transport):
+    headers = transport.get("headers", {})
+    host = next((v for k, v in headers.items() if k.lower() == "host"), None)
+    host = host or transport.get("host", "")
+    if isinstance(host, list):
+        host = host[0] if host else ""
+    return host
+
+
+def caddy_endpoint(args, inbound):
+    transport = inbound.get("transport", {})
+    host = transport_host(transport)
+    if not host:
+        raise SubscriptionError("回环监听节点缺少公开域名，无法导出")
+    host = hostname(host, domain_only=True)
+    path = args.caddy_dir / "233boy" / (host + ".conf")
+    if not path.is_file() or path.is_symlink():
+        raise SubscriptionError("未找到脚本管理的 Caddy 入口，请检查 no-auto-tls 配置")
+    text = path.read_text(encoding="utf-8")
+    site = re.search(r"(?m)^\s*" + re.escape(host) + r":([0-9]+)\s*\{", text)
+    upstream = re.search(r"reverse_proxy\s+\S+\s+(?:h2c://)?127\.0\.0\.1:" +
+                         str(port_number(inbound.get("listen_port"))) + r"(?:\s|$)", text)
+    if not site or not upstream:
+        raise SubscriptionError("Caddy 入口与本机监听端口不匹配")
+    return host, port_number(site[1])
+
+
+def client_tls(args, config_path, document, inbound, mapped_host):
+    source = inbound.get("tls", {})
+    if not source.get("enabled") and not mapped_host:
+        return None
+    tls = {"enabled": True}
+    provider = source.get("certificate_provider", {}) or source.get("acme", {})
+    domains = provider.get("domain", [])
+    if isinstance(domains, str):
+        domains = [domains]
+    server_name = mapped_host or source.get("server_name") or (domains[0] if domains else "")
+    if server_name:
+        tls["server_name"] = hostname(server_name)
+    reality = source.get("reality", {})
+    if reality.get("enabled"):
+        public_key = reality.get("public_key", "")
+        for outbound in document.get("outbounds", []):
+            tag = outbound.get("tag", "")
+            if tag.startswith("public_key_"):
+                public_key = tag[len("public_key_"):]
+                break
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", public_key):
+            raise SubscriptionError("REALITY 缺少公开密钥元数据，请先使用脚本修复该节点")
+        short_id = reality.get("short_id", [""])
+        short_id = short_id[0] if isinstance(short_id, list) and short_id else short_id or ""
+        if not isinstance(short_id, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,8}", short_id):
+            raise SubscriptionError("REALITY short_id 无效")
+        tls["reality"] = {"enabled": True, "public_key": public_key, "short_id": short_id}
+        tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
+        return tls
+    if mapped_host:
+        return tls  # Public Caddy certificate, not the backend's certificate.
+    if source.get("alpn"):
+        tls["alpn"] = list(source["alpn"])
+    # The original script uses a self-signed certificate for direct TLS nodes.
+    # Preserve that explicit compatibility setting; never copy key_path/private_key.
+    if not domains:
+        cert_path = source.get("certificate_path", "")
+        builtin_cert = args.conf_dir.parent / "bin" / "tls.cer"
+        if cert_path and Path(cert_path).resolve() == builtin_cert.resolve():
+            tls["insecure"] = True
+        elif source.get("certificate") or cert_path:
+            raise SubscriptionError("自定义 TLS 证书请配置 certificate_provider/acme 域名后导出")
+    return tls
+
+
+def node_outbounds(args, settings):
+    nodes, skipped, seen = [], [], set()
+    if not args.conf_dir.is_dir():
+        raise SubscriptionError("本机节点配置目录不存在")
+    for path in sorted(args.conf_dir.glob("*.json")):
+        if "dynamic-port-" in path.name and "-link" in path.name:
+            continue
+        try:
+            if path.is_symlink() or path.stat().st_size > 1024 * 1024:
+                raise SubscriptionError("忽略符号链接或过大的配置文件")
+            try:
+                document = read_json(path)
+            except SubscriptionError:
+                raise SubscriptionError("节点文件 " + path.name + " 格式无效；请修复后刷新") from None
+            inbounds = document.get("inbounds", [])
+            if not isinstance(inbounds, list):
+                raise SubscriptionError("inbounds 必须是数组")
+            for inbound_index, inbound in enumerate(inbounds, 1):
+                protocol = inbound.get("type")
+                if protocol not in SUPPORTED:
+                    skipped.append({"file": path.name, "reason": "非可订阅协议：" + str(protocol)})
+                    continue
+                mapped_host = ""
+                server, port = settings["server"], port_number(inbound.get("listen_port"))
+                if inbound.get("listen") in ("127.0.0.1", "::1", "localhost"):
+                    mapped_host, port = caddy_endpoint(args, inbound)
+                    server = mapped_host
+                tls = client_tls(args, path, document, inbound, mapped_host)
+                provider = inbound.get("tls", {}).get("certificate_provider", {}) or inbound.get("tls", {}).get("acme", {})
+                if not mapped_host and provider.get("domain"):
+                    domains = provider["domain"]
+                    server = hostname(domains[0] if isinstance(domains, list) else domains)
+                transport = inbound.get("transport", {})
+                if transport.get("type", "") not in ("", "ws", "http", "httpupgrade", "grpc", "quic"):
+                    raise SubscriptionError("不支持的传输类型")
+                users = inbound.get("users") or [{}]
+                for user_index, user in enumerate(users, 1):
+                    node = {"type": protocol, "tag": "node-" + path.stem,
+                            "server": server, "server_port": port}
+                    if len(inbounds) > 1:
+                        node["tag"] += "-" + str(inbound_index)
+                    if len(users) > 1:
+                        node["tag"] += "-user" + str(user_index)
+                    if protocol in ("vmess", "vless", "tuic"):
+                        node["uuid"] = required(user, "uuid")
+                    if protocol in ("trojan", "hysteria2", "tuic", "anytls"):
+                        node["password"] = required(user, "password")
+                    if protocol == "vmess":
+                        node["security"] = "auto"
+                        node["alter_id"] = user.get("alterId", 0)
+                    if protocol == "vless" and user.get("flow"):
+                        node["flow"] = user["flow"]
+                    if protocol == "shadowsocks":
+                        node["method"] = required(inbound, "method")
+                        node["password"] = required(inbound, "password")
+                        if user.get("password"):
+                            node["password"] += ":" + user["password"]
+                    if protocol == "tuic":
+                        node["congestion_control"] = inbound.get("congestion_control", "bbr")
+                    if protocol == "hysteria2" and inbound.get("obfs"):
+                        node["obfs"] = {"type": required(inbound["obfs"], "type"),
+                                        "password": required(inbound["obfs"], "password")}
+                    if protocol == "socks":
+                        node.update({"version": "5", "username": required(user, "username"),
+                                     "password": required(user, "password")})
+                    if tls:
+                        node["tls"] = copy.deepcopy(tls)
+                        if tls.get("insecure"):
+                            certificate = args.conf_dir.parent / "bin" / "tls.cer"
+                            if certificate.is_file():
+                                try:
+                                    der = ssl.PEM_cert_to_DER_cert(certificate.read_text(encoding="ascii"))
+                                    node["_certificate_sha256"] = hashlib.sha256(der).hexdigest()
+                                except (ValueError, UnicodeError):
+                                    raise SubscriptionError("本机自签名证书格式无效") from None
+                    if transport:
+                        # Whitelist client transport fields, not the full inbound.
+                        node["transport"] = {key: copy.deepcopy(transport[key]) for key in
+                                             ("type", "path", "host", "headers", "method", "service_name",
+                                              "max_early_data", "early_data_header_name") if key in transport}
+                    identity = json.dumps({k: v for k, v in node.items() if k != "tag"}, sort_keys=True)
+                    if identity not in seen:
+                        nodes.append(node)
+                        seen.add(identity)
+        except (SubscriptionError, OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            # Never print the JSON or credentials from an invalid input.
+            if isinstance(error, SubscriptionError) and "格式无效；请修复" in str(error):
+                raise
+            reason = str(error) if isinstance(error, SubscriptionError) else "配置字段或文件读取无效"
+            skipped.append({"file": path.name, "reason": reason})
+    return nodes, skipped
+
+
+def b64(text):
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def authority(server, port):
+    return ("[" + server + "]" if ":" in server else server) + ":" + str(port)
+
+
+def uri(node):
+    protocol, tls, transport = node["type"], node.get("tls", {}), node.get("transport", {})
+    network = transport.get("type", "tcp")
+    host = transport_host(transport)
+    if protocol == "vmess":
+        value = {"v": "2", "ps": node["tag"], "add": node["server"], "port": str(node["server_port"]),
+                 "id": node["uuid"], "aid": str(node.get("alter_id", 0)), "scy": "auto", "type": "none",
+                 "net": "h2" if network == "http" and tls else network,
+                 "host": host, "path": transport.get("path", ""), "tls": "tls" if tls else ""}
+        if tls:
+            value.update(sni=tls.get("server_name", ""), alpn=",".join(tls.get("alpn", [])))
+            if tls.get("insecure"):
+                value["allowInsecure"] = "1"
+        return "vmess://" + b64(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    if protocol == "shadowsocks":
+        credentials = b64(node["method"] + ":" + node["password"])
+        return "ss://" + credentials + "@" + authority(node["server"], node["server_port"]) + "#" + quote(node["tag"], safe="")
+    if protocol == "socks":
+        credentials = b64(node["username"] + ":" + node["password"])
+    elif protocol == "tuic":
+        credentials = quote(node["uuid"], safe="") + ":" + quote(node["password"], safe="")
+    else:
+        credentials = quote(node["uuid"] if protocol == "vless" else node["password"], safe="")
+    query = {}
+    if protocol in ("vless", "trojan"):
+        query.update(type="h2" if network == "http" and tls else network,
+                     security="reality" if tls.get("reality") else "tls" if tls else "none")
+        if protocol == "vless":
+            query["encryption"] = "none"
+        if node.get("flow"):
+            query["flow"] = node["flow"]
+        if transport.get("path"):
+            query["path"] = transport["path"]
+        if host:
+            query["host"] = host
+        if transport.get("service_name"):
+            query["serviceName"] = transport["service_name"]
+    if tls:
+        if tls.get("server_name"):
+            query["sni"] = tls["server_name"]
+        if tls.get("alpn"):
+            query["alpn"] = ",".join(tls["alpn"])
+        if tls.get("insecure"):
+            query.update(insecure="1", allowInsecure="1")
+        if tls.get("reality"):
+            query.update(pbk=tls["reality"]["public_key"], sid=tls["reality"]["short_id"], fp="chrome")
+    if protocol == "tuic":
+        query["congestion_control"] = node["congestion_control"]
+    if protocol == "hysteria2" and node.get("_certificate_sha256"):
+        query["pinSHA256"] = node["_certificate_sha256"]
+    if node.get("obfs"):
+        query.update(obfs=node["obfs"]["type"], **{"obfs-password": node["obfs"]["password"]})
+    return (protocol + "://" + credentials + "@" + authority(node["server"], node["server_port"]) +
+            ("?" + urlencode(query, quote_via=quote) if query else "") + "#" + quote(node["tag"], safe=""))
+
+
+def mihomo_node(node):
+    protocol, tls, transport = node["type"], node.get("tls", {}), node.get("transport", {})
+    network = transport.get("type", "tcp")
+    if network == "quic":
+        raise SubscriptionError("Mihomo 不支持 V2Ray QUIC 传输")
+    result = {"name": node["tag"], "type": {"shadowsocks": "ss", "socks": "socks5"}.get(protocol, protocol),
+              "server": node["server"], "port": node["server_port"], "udp": True}
+    for key in ("uuid", "password", "username", "flow"):
+        if key in node:
+            result[key] = node[key]
+    if protocol == "shadowsocks":
+        result["cipher"] = node["method"]
+    if protocol == "vmess":
+        result.update(cipher="auto", alterId=node.get("alter_id", 0))
+    if protocol == "tuic":
+        result["congestion-controller"] = node["congestion_control"]
+    if tls:
+        if protocol in ("vmess", "vless"):
+            result["tls"] = True
+        result["servername" if protocol == "vmess" else "sni"] = tls.get("server_name", node["server"])
+        result["skip-cert-verify"] = tls.get("insecure", False)
+        if node.get("_certificate_sha256"):
+            result["fingerprint"] = node["_certificate_sha256"]
+        if tls.get("alpn"):
+            result["alpn"] = tls["alpn"]
+        if tls.get("reality"):
+            result["reality-opts"] = {"public-key": tls["reality"]["public_key"], "short-id": tls["reality"]["short_id"]}
+            result["client-fingerprint"] = "chrome"
+    if node.get("obfs"):
+        result.update(obfs=node["obfs"]["type"], **{"obfs-password": node["obfs"]["password"]})
+    if network != "tcp":
+        result["network"] = network
+        if network in ("ws", "httpupgrade"):
+            result["network"] = "ws"
+            opts = {"path": transport.get("path", "/"), "headers": transport.get("headers", {})}
+            if network == "httpupgrade":
+                opts["v2ray-http-upgrade"] = True
+            for source, target in (("max_early_data", "max-early-data"), ("early_data_header_name", "early-data-header-name")):
+                if source in transport:
+                    opts[target] = transport[source]
+            result["ws-opts"] = opts
+        elif network == "http":
+            host = transport_host(transport)
+            if tls:
+                result.update(network="h2", **{"h2-opts": {"path": transport.get("path", "/"), "host": [host] if host else []}})
+            else:
+                result["http-opts"] = {"method": transport.get("method", "GET"), "path": [transport.get("path", "/")],
+                                       "headers": {"Host": [host]} if host else {}}
+        elif network == "grpc":
+            result["grpc-opts"] = {"grpc-service-name": transport.get("service_name", "")}
+    return result
+
+
+def render(args, settings):
+    nodes, skipped = node_outbounds(args, settings)
+    report = {"nodes": len(nodes), "clients": {}, "skipped": skipped, "warnings": []}
+    if any(node.get("tls", {}).get("insecure") for node in nodes):
+        report["warnings"].append("直连 TLS 节点沿用原脚本的自签名证书设置；订阅下载使用独立 HTTPS 证书。")
+    links = []
+    for node in nodes:
+        # Raw URI cannot reliably represent sing-box's HTTP/QUIC transports in all clients.
+        if node.get("transport", {}).get("type") in ("http", "quic"):
+            report["skipped"].append({"file": node["tag"], "clients": ["v2rayN", "Shadowrocket"],
+                                       "reason": "此传输仅导出到能准确表达它的完整配置；建议使用 TCP/WS/HTTPUpgrade"})
+            continue
+        links.append(uri(node))
+    outputs = {"v2rayn.txt": b64("\n".join(links)) + "\n", "shadowrocket.txt": b64("\n".join(links)) + "\n"}
+    proxies = []
+    for node in nodes:
+        try:
+            proxies.append(mihomo_node(node))
+        except SubscriptionError as error:
+            report["skipped"].append({"file": node["tag"], "clients": ["Mihomo"], "reason": str(error)})
+    # JSON is valid YAML 1.2. This avoids a PyYAML dependency and escaping bugs.
+    outputs["mihomo.yaml"] = json_text({"mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "info",
+                                         "proxies": proxies, "proxy-groups": [{"name": "PROXY", "type": "select",
+                                         "proxies": [p["name"] for p in proxies] + ["DIRECT"]}], "rules": ["MATCH,PROXY"]})
+    sing_box_nodes = [{key: value for key, value in node.items() if not key.startswith("_")} for node in nodes]
+    outputs["sing-box.json"] = json_text({
+        "log": {"level": "warn"},
+        "dns": {"servers": [{"type": "local", "tag": "local-dns"},
+                            {"type": "https", "tag": "proxy-dns", "server": "1.1.1.1", "detour": "PROXY"}], "final": "proxy-dns"},
+        "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": True, "strict_route": True}],
+        "outbounds": [{"type": "selector", "tag": "PROXY", "outbounds": [n["tag"] for n in nodes] + ["DIRECT"]}] +
+                     sing_box_nodes + [{"type": "direct", "tag": "DIRECT"}],
+        "route": {"auto_detect_interface": True, "default_domain_resolver": "local-dns",
+                  "rules": [{"protocol": "dns", "action": "hijack-dns"}], "final": "PROXY"}})
+    report["clients"] = dict(zip(CLIENTS, (len(links), len(links), len(proxies), len(nodes))))
+    return outputs, report
+
+
+def output_access(settings):
+    reader = settings.get("reader_user", "root")
+    if reader != "root" and os.name == "posix":
+        import pwd
+        try:
+            return pwd.getpwnam(reader).pw_gid
+        except KeyError:
+            raise SubscriptionError("Caddy 服务用户不存在") from None
+    return None
+
+
+def prepare_output_directory(args, settings):
+    gid = output_access(settings)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    if gid is not None:
+        os.chown(args.output_dir.parent, -1, gid)
+        os.chown(args.output_dir, -1, gid)
+    os.chmod(args.output_dir.parent, 0o750 if gid is not None else 0o700)
+    os.chmod(args.output_dir, 0o750 if gid is not None else 0o700)
+    return gid
+
+
+def write_outputs(args, settings, outputs, report):
+    gid = prepare_output_directory(args, settings)
+    for name, text in outputs.items():
+        atomic_write(args.output_dir / name, text, 0o640 if gid is not None else 0o600, gid)
+    atomic_write(args.settings.parent / "report.json", json_text(report))
+
+
+def caddy_site(args, settings):
+    token = settings["token"]
+    paths = " ".join("/sub/" + token + "/" + name for name in FILES)
+    root = json.dumps(str(args.output_dir).replace("\\", "/"))
+    return ("# Managed by sb sub; only exact token paths are served.\n" +
+            settings["domain"] + ":" + str(settings["https_port"]) + " {\n" +
+            "  @subscription path " + paths + "\n" +
+            "  handle @subscription {\n" +
+            "    uri strip_prefix /sub/" + token + "\n" +
+            "    root * " + root + "\n" +
+            '    header Cache-Control "private, no-store"\n' +
+            '    header X-Content-Type-Options "nosniff"\n' +
+            "    file_server\n  }\n  handle {\n    respond 404\n  }\n}\n")
+
+
+def restart_caddy(args):
+    if args.init_system == "systemd":
+        command = ["systemctl", "restart", "caddy"]
+    else:
+        command = ["rc-service", "caddy", "restart"]
+    subprocess.run(command, check=True, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def apply_settings(args, settings, restart=restart_caddy):
+    """Validate, publish and restart; restore all previous files on failure."""
+    outputs, report = render(args, settings) if settings["enabled"] else ({}, {"nodes": 0, "clients": {}, "skipped": []})
+    site = args.caddy_dir / "sites" / "sing-box-subscription.conf"
+    caddyfile = args.caddy_dir / "Caddyfile"
+    if not caddyfile.is_file() or not re.search(r"(?m)^\s*import\s+\"?" + re.escape(str(args.caddy_dir)) + r"/sites/\*\.conf\"?\s*$",
+                                               caddyfile.read_text(encoding="utf-8")):
+        raise SubscriptionError("Caddyfile 未导入 sites/*.conf；请先检查已有 Caddy 配置，脚本不会覆盖它")
+    if settings["enabled"]:
+        for other in args.caddy_dir.rglob("*.conf"):
+            if other != site and re.search(r"(?m)^\s*" + re.escape(settings["domain"]) + r"(?::\d+)?\s*\{",
+                                            other.read_text(encoding="utf-8")):
+                raise SubscriptionError("订阅域名已用于其他站点，请使用独立子域名")
+    paths = [args.settings, site, args.settings.parent / "report.json"] + [args.output_dir / name for name in FILES]
+    previous = {path: (path.read_text(encoding="utf-8") if path.exists() else None) for path in paths}
+    old_settings = read_json(args.settings) if args.settings.exists() else settings
+    restarted = False
+    try:
+        if settings["enabled"]:
+            write_outputs(args, settings, outputs, report)
+            gid = output_access(settings)
+            atomic_write(site, caddy_site(args, settings), 0o640 if gid is not None else 0o600, gid)
+        else:
+            site.unlink(missing_ok=True)
+        subprocess.run([str(args.caddy_binary), "validate", "--config", str(caddyfile), "--adapter", "caddyfile"],
+                       check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atomic_write(args.settings, json_text(settings))
+        restarted = True
+        restart(args)
+        if not settings["enabled"]:
+            for name in FILES:
+                (args.output_dir / name).unlink(missing_ok=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        prepare_output_directory(args, old_settings)
+        for path, text in previous.items():
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                gid = output_access(old_settings) if path.parent == args.output_dir or path == site else None
+                atomic_write(path, text, 0o640 if gid is not None else 0o600, gid)
+        if restarted:
+            try:
+                restart(args)
+            except (OSError, subprocess.SubprocessError):
+                raise SubscriptionError("Caddy 启动失败，文件已恢复；请检查 Caddy 服务状态") from None
+        raise SubscriptionError("Caddy 检查或启动失败，已恢复此前订阅配置") from error
+    return report
+
+
+def print_urls(settings):
+    if not settings.get("enabled"):
+        print("订阅已关闭")
+        return
+    base = "https://" + settings["domain"] + (":" + str(settings["https_port"]) if settings["https_port"] != 443 else "")
+    for client, filename in zip(CLIENTS, FILES):
+        print(client + ": " + base + "/sub/" + settings["token"] + "/" + filename)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="本机 sing-box 节点订阅，不请求外部转换服务")
+    parser.add_argument("--settings", type=Path, default=Path("/etc/sing-box/subscription/settings.json"))
+    parser.add_argument("--conf-dir", type=Path, default=Path("/etc/sing-box/conf"))
+    parser.add_argument("--output-dir", type=Path, default=Path("/var/lib/sing-box-sub/public"))
+    parser.add_argument("--caddy-dir", type=Path, default=Path("/etc/caddy"))
+    parser.add_argument("--caddy-binary", type=Path, default=Path("/usr/local/bin/caddy"))
+    parser.add_argument("--init-system", choices=("systemd", "openrc"), default="systemd")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("setup", "validate-input"):
+        setup = commands.add_parser(action)
+        setup.add_argument("--domain", required=True)
+        setup.add_argument("--server", required=True)
+        setup.add_argument("--https-port", type=int, default=443)
+        setup.add_argument("--reader-user", default="root")
+    for command in ("refresh", "urls", "status", "reset-token", "disable"):
+        commands.add_parser(command)
+    args = parser.parse_args()
+    try:
+        if args.command == "validate-input":
+            hostname(args.domain, domain_only=True)
+            hostname(args.server)
+            port_number(args.https_port)
+            return 0
+        with locked(args.settings):
+            if args.command == "setup":
+                old = load_settings(args) if args.settings.exists() else {}
+                settings = {"version": 1, "enabled": True, "server": hostname(args.server),
+                            "domain": hostname(args.domain, domain_only=True), "https_port": port_number(args.https_port),
+                            "token": old["token"] if old.get("enabled") else secrets.token_hex(32), "reader_user": args.reader_user}
+                report = apply_settings(args, settings)
+                print(json_text(report))
+                print_urls(settings)
+                return 0
+            settings = load_settings(args)
+            if args.command == "urls":
+                print_urls(settings)
+            elif args.command == "status":
+                print("订阅状态：" + ("开启" if settings.get("enabled") else "关闭"))
+                report_path = args.settings.parent / "report.json"
+                if settings.get("enabled") and report_path.exists():
+                    print(json_text(read_json(report_path)))
+            elif args.command == "refresh":
+                if settings.get("enabled"):
+                    outputs, report = render(args, settings)
+                    write_outputs(args, settings, outputs, report)
+                    print(json_text(report))
+            elif args.command == "reset-token":
+                if not settings.get("enabled"):
+                    raise SubscriptionError("订阅已关闭，请先运行 sb sub setup")
+                settings["token"] = secrets.token_hex(32)
+                apply_settings(args, settings)
+                print_urls(settings)
+            elif args.command == "disable":
+                settings["enabled"] = False
+                settings["token"] = secrets.token_hex(32)
+                apply_settings(args, settings)
+                print("订阅已关闭，旧链接已失效")
+        return 0
+    except (SubscriptionError, OSError, KeyError, ValueError, TypeError, AttributeError):
+        error = sys.exc_info()[1]
+        print("订阅操作失败：" + (str(error) if isinstance(error, SubscriptionError) else "配置或文件操作无效，请检查路径和权限"), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
