@@ -1,3 +1,10 @@
+# 本仓库扩展
+
+基于 233boy/sing-box，增加同一台 VPS 的本机节点聚合订阅，面向 v2rayN、Shadowrocket、Clash Verge/Mihomo 和 sing-box。
+
+支持原节点菜单、本机生成、HTTPS 令牌链接、节点变更刷新、保留现有节点的脚本迁移。
+安装、使用、协议限制和验证方式见 [本机订阅说明](docs/subscription.md)。原作者署名与 GPL-3.0 许可证保留。
+
 # 介绍
 
 最好用的 sing-box 一键安装脚本 & 管理脚本

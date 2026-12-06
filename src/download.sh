@@ -23,10 +23,7 @@ download() {
     latest_ver=$2
     [[ ! $latest_ver ]] && get_latest_version $1
     # tmp dir
-    tmpdir=$(mktemp -u)
-    [[ ! $tmpdir ]] && {
-        tmpdir=/tmp/tmp-$RANDOM
-    }
+    tmpdir=$(mktemp -d) || err "无法创建临时目录"
     mkdir -p $tmpdir
     case $1 in
     core)
@@ -42,6 +39,13 @@ download() {
         tmpfile=$tmpdir/sh.tar.gz
         link="https://github.com/${is_sh_repo}/releases/download/${latest_ver}/code.tar.gz"
         download_file
+        local sub_expected sub_actual
+        sub_expected=$(_wget -qO- "$link.sha256" | awk '{print $1}')
+        sub_actual=$(sha256sum "$tmpfile" | awk '{print $1}')
+        if [[ ! $sub_expected =~ ^[a-fA-F0-9]{64}$ || $sub_expected != "$sub_actual" ]]; then
+            rm -rf "$tmpdir"
+            err "脚本更新包 SHA256 校验失败，未更新脚本"
+        fi
         tar zxf $tmpfile -C $is_sh_dir
         chmod +x $is_sh_bin ${is_sh_bin/$is_core/sb}
         ;;

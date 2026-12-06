@@ -1,31 +1,56 @@
-name: Main
+name: Verify and release
 
-on: push
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ['3.9', '3.12']
     steps:
-      - name: checkout
-        uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          fetch-depth: 0
-      - name: get ver
+          python-version: ${{ matrix.python }}
+      - name: Check shell syntax
         run: |
-          echo "$(cat *.sh | grep is_sh_ver=)" >> $GITHUB_ENV
-          echo "old=$(git tag | tail -n1)" >> $GITHUB_ENV
-      # - name: test
-      #   if: env.is_sh_ver == env.old 
-      #   run: |
-      #     echo not found new version.
-      #     exit 1
-      - name: tar
-        run: tar zcvf code.tar.gz ./*
-      - name: release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: code.tar.gz
-          tag_name: ${{ env.is_sh_ver }}
+          for script in install.sh sing-box.sh src/*.sh; do
+            bash -n "$script"
+          done
+      - name: Test local subscription and rollback
+        run: python -m unittest discover -s tests -v
+      - name: Validate with official client cores and Caddy
+        if: matrix.python == '3.12'
+        run: python tests/verify_native.py --download-tools
+
+  release:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package and publish a new script version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^is_sh_ver=//p' sing-box.sh)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+$ ]]
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Version already published; bump is_sh_ver to publish changes."
+            exit 0
+          fi
+          tar --owner=0 --group=0 -czf code.tar.gz install.sh sing-box.sh src LICENSE README.md docs
+          sha256sum code.tar.gz > code.tar.gz.sha256
+          gh release create "$version" code.tar.gz code.tar.gz.sha256 \
+            --target "$GITHUB_SHA" --title "$version" --notes-file docs/release-notes.md
