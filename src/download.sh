@@ -20,6 +20,7 @@ get_latest_version() {
     unset name url
 }
 download() {
+    local tmpdir tmpfile link
     latest_ver=$2
     [[ ! $latest_ver ]] && get_latest_version $1
     # tmp dir

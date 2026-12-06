@@ -1,20 +1,26 @@
-# 一键安装
+# 一键安装（无需域名）
 
-以下命令已填写本机的订阅域名 `sub.hsys.cc.cd` 和 VPS 公网 IP `154.12.46.85`，适用于全新服务器。
+在 VPS 的 **root 终端**执行下面命令。安装程序会自动识别公网 IP，生成四类客户端的 HTTPS 订阅链接，并由 Caddy 自动申请、续期 IP 证书。
 
-在 VPS 的 **root 终端**执行。命令会安装依赖，并配置 sing-box、Caddy 和 HTTPS 订阅；请先在防火墙与安全组放行 **TCP 80、443**，节点端口按安装输出放行。
+请先在防火墙与安全组放行 **TCP 80、443**；命令会安装依赖、配置 sing-box 与 Caddy。首次签发证书最多等待 180 秒，节点端口按安装输出放行。
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --subscription-domain sub.hsys.cc.cd --subscription-address 154.12.46.85
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh)
 ```
 
-安装完成后，运行以下命令查看四类客户端的订阅链接：
+已有 233boy 脚本或旧版域名订阅时，使用以下命令备份并升级脚本、保留节点、切换到公网 IP HTTPS 订阅：
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script
+```
+
+查看四类客户端的订阅链接：
 
 ```bash
 sb sub urls
 ```
 
-已有 233boy 安装时，请按[迁移说明](docs/subscription.md#迁移已有的-233boy-脚本)操作；用于其他 VPS 时，请替换域名和 IP。
+订阅下载无需域名或 DNS 解析，链接以 `https://公网IP/` 开头。详细前提、端口及迁移说明见[本机订阅说明](docs/subscription.md)。
 
 # 本仓库扩展
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local-only subscription export for the 233boy sing-box configuration layout.
 
-No network requests, third-party packages, or server private-key exports.
+No third-party conversion service, Python packages, or server private-key exports.
 """
 
 import argparse
@@ -15,16 +15,20 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import quote, urlencode
 
 
 FILES = ("v2rayn.txt", "shadowrocket.txt", "mihomo.yaml", "sing-box.json")
 CLIENTS = ("v2rayN", "Shadowrocket", "Mihomo", "sing-box")
 SUPPORTED = {"vmess", "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks"}
+ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
+SNI_MARKER = "# Managed by sb sub: default SNI for IP HTTPS"
 
 
 class SubscriptionError(Exception):
@@ -83,6 +87,22 @@ def port_number(value):
     return port
 
 
+def public_ip(value):
+    try:
+        address = ipaddress.ip_address(str(value).strip().removeprefix("[").removesuffix("]"))
+    except ValueError:
+        raise SubscriptionError("订阅地址必须是公网 IP，无需填写域名") from None
+    if not address.is_global or address.is_multicast or getattr(address, "scope_id", None) or getattr(address, "ipv4_mapped", None):
+        raise SubscriptionError("订阅需要可从公网访问的 IPv4 或 IPv6 地址")
+    return str(address)
+
+
+def endpoint_host(settings):
+    if settings.get("version", 1) < 2:
+        return hostname(settings["domain"], domain_only=True)
+    return public_ip(settings["server"])
+
+
 def atomic_write(path, text, mode=0o600, gid=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".sub-", dir=path.parent)
@@ -129,7 +149,7 @@ def load_settings(args):
         raise SubscriptionError("尚未配置订阅，请运行 sb sub setup")
     settings = read_json(args.settings)
     hostname(settings["server"])
-    hostname(settings["domain"], domain_only=True)
+    endpoint_host(settings)
     port_number(settings["https_port"])
     if not re.fullmatch(r"[a-f0-9]{64}", settings.get("token", "")):
         raise SubscriptionError("访问令牌无效，请重新配置订阅")
@@ -493,11 +513,16 @@ def write_outputs(args, settings, outputs, report):
 
 
 def caddy_site(args, settings):
+    server = public_ip(settings["server"])
     token = settings["token"]
     paths = " ".join("/sub/" + token + "/" + name for name in FILES)
     root = json.dumps(str(args.output_dir).replace("\\", "/"))
     return ("# Managed by sb sub; only exact token paths are served.\n" +
-            settings["domain"] + ":" + str(settings["https_port"]) + " {\n" +
+            "https://" + authority(server, settings["https_port"]) + " {\n" +
+            "  tls {\n" +
+            "    issuer acme " + ACME_DIRECTORY + " {\n" +
+            "      profile shortlived\n" +
+            "    }\n  }\n" +
             "  @subscription path " + paths + "\n" +
             "  handle @subscription {\n" +
             "    uri strip_prefix /sub/" + token + "\n" +
@@ -505,6 +530,60 @@ def caddy_site(args, settings):
             '    header Cache-Control "private, no-store"\n' +
             '    header X-Content-Type-Options "nosniff"\n' +
             "    file_server\n  }\n  handle {\n    respond 404\n  }\n}\n")
+
+
+def caddy_ip_defaults(text, settings):
+    # IP HTTPS clients normally omit SNI. This also supports a public IP behind NAT.
+    managed = re.compile(r"(?m)^[ \t]*" + re.escape(SNI_MARKER) + r"\n[ \t]*default_sni[^\n]*\n?")
+    text = managed.sub("", text)
+    if not settings["enabled"]:
+        return text
+    server = public_ip(settings["server"])
+    existing = re.search(r"(?m)^[ \t]*default_sni[ \t]+([^\s#]+)", text)
+    if existing:
+        if existing[1].strip('"') != server:
+            raise SubscriptionError("Caddy 已设置其他 default_sni，请先检查现有配置")
+        return text
+    option = "  " + SNI_MARKER + "\n  default_sni " + server + "\n"
+    meaningful = re.sub(r"(?m)^[ \t]*(?:#[^\n]*)?\n", "", text).lstrip()
+    if meaningful.startswith("{"):
+        opening = re.search(r"(?m)^[ \t]*\{[ \t]*(?:#[^\n]*)?\n", text)
+        if not opening:
+            raise SubscriptionError("无法安全识别 Caddy 全局配置块")
+        return text[:opening.end()] + option + text[opening.end():]
+    return "{\n" + option + "}\n" + text
+
+
+def require_caddy_version(args):
+    try:
+        value = subprocess.run([str(args.caddy_binary), "version"], capture_output=True, text=True,
+                               check=True, timeout=10).stdout
+        match = re.search(r"v?(\d+)\.(\d+)\.(\d+)", value)
+    except (OSError, subprocess.SubprocessError):
+        raise SubscriptionError("无法运行 Caddy，请先检查安装") from None
+    if not match or tuple(map(int, match.groups())) < (2, 11, 1):
+        raise SubscriptionError("公网 IP 证书需要 Caddy 2.11.1+，请先运行 sb update caddy 后重试")
+
+
+def wait_for_https(settings, timeout=180, context=None):
+    server = public_ip(settings["server"])
+    context = context or ssl.create_default_context()
+    if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+        raise SubscriptionError("HTTPS 检查必须验证证书链和 IP 地址")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for loopback in ("127.0.0.1", "::1"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with socket.create_connection((loopback, settings["https_port"]), timeout=min(3, remaining)) as connection:
+                    with context.wrap_socket(connection, server_hostname=server):
+                        return
+            except OSError:
+                continue
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise SubscriptionError("HTTPS IP 证书未就绪，请确认公网 TCP 80/443 可达，并检查 Caddy 证书签发日志")
 
 
 def restart_caddy(args):
@@ -523,16 +602,27 @@ def apply_settings(args, settings, restart=restart_caddy):
     if not caddyfile.is_file() or not re.search(r"(?m)^\s*import\s+\"?" + re.escape(str(args.caddy_dir)) + r"/sites/\*\.conf\"?\s*$",
                                                caddyfile.read_text(encoding="utf-8")):
         raise SubscriptionError("Caddyfile 未导入 sites/*.conf；请先检查已有 Caddy 配置，脚本不会覆盖它")
+    if caddyfile.is_symlink():
+        raise SubscriptionError("Caddyfile 是符号链接，请先检查配置管理方式")
+    new_caddyfile = caddy_ip_defaults(caddyfile.read_text(encoding="utf-8"), settings)
     if settings["enabled"]:
+        server = public_ip(settings["server"])
+        site_name = re.escape(authority(server, settings["https_port"]))
+        if settings["https_port"] == 443:
+            host_only = "[" + server + "]" if ":" in server else server
+            site_name = "(?:" + site_name + "|" + re.escape(host_only) + ")"
         for other in args.caddy_dir.rglob("*.conf"):
-            if other != site and re.search(r"(?m)^\s*" + re.escape(settings["domain"]) + r"(?::\d+)?\s*\{",
+            if other != site and re.search(r"(?m)^\s*(?:https://)?" + site_name + r"\s*\{",
                                             other.read_text(encoding="utf-8")):
-                raise SubscriptionError("订阅域名已用于其他站点，请使用独立子域名")
-    paths = [args.settings, site, args.settings.parent / "report.json"] + [args.output_dir / name for name in FILES]
+                raise SubscriptionError("该 IP 的 HTTPS 入口已用于其他站点，请检查现有配置或使用其他 HTTPS 端口")
+    paths = [args.settings, site, caddyfile, args.settings.parent / "report.json"] + [args.output_dir / name for name in FILES]
     previous = {path: (path.read_text(encoding="utf-8") if path.exists() else None) for path in paths}
+    attributes = {path: (path.stat().st_mode & 0o777, path.stat().st_gid if os.name == "posix" else None)
+                  for path in paths if path.exists()}
     old_settings = read_json(args.settings) if args.settings.exists() else settings
     restarted = False
     try:
+        atomic_write(caddyfile, new_caddyfile, *attributes[caddyfile])
         if settings["enabled"]:
             write_outputs(args, settings, outputs, report)
             gid = output_access(settings)
@@ -544,23 +634,25 @@ def apply_settings(args, settings, restart=restart_caddy):
         atomic_write(args.settings, json_text(settings))
         restarted = True
         restart(args)
+        if settings["enabled"]:
+            wait_for_https(settings, getattr(args, "certificate_timeout", 180))
         if not settings["enabled"]:
             for name in FILES:
                 (args.output_dir / name).unlink(missing_ok=True)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError, SubscriptionError) as error:
         prepare_output_directory(args, old_settings)
         for path, text in previous.items():
             if text is None:
                 path.unlink(missing_ok=True)
             else:
-                gid = output_access(old_settings) if path.parent == args.output_dir or path == site else None
-                atomic_write(path, text, 0o640 if gid is not None else 0o600, gid)
+                atomic_write(path, text, *attributes[path])
         if restarted:
             try:
                 restart(args)
             except (OSError, subprocess.SubprocessError):
                 raise SubscriptionError("Caddy 启动失败，文件已恢复；请检查 Caddy 服务状态") from None
-        raise SubscriptionError("Caddy 检查或启动失败，已恢复此前订阅配置") from error
+        reason = str(error) if isinstance(error, SubscriptionError) else "Caddy 配置检查或启动失败"
+        raise SubscriptionError(reason + "；已恢复此前订阅配置") from error
     return report
 
 
@@ -568,7 +660,11 @@ def print_urls(settings):
     if not settings.get("enabled"):
         print("订阅已关闭")
         return
-    base = "https://" + settings["domain"] + (":" + str(settings["https_port"]) if settings["https_port"] != 443 else "")
+    host = endpoint_host(settings)
+    host = "[" + host + "]" if ":" in host else host
+    base = "https://" + host + (":" + str(settings["https_port"]) if settings["https_port"] != 443 else "")
+    if settings.get("version", 1) < 2:
+        print("当前为旧版域名配置，运行 sb sub setup 可切换到公网 IP HTTPS 订阅")
     for client, filename in zip(CLIENTS, FILES):
         print(client + ": " + base + "/sub/" + settings["token"] + "/" + filename)
 
@@ -581,27 +677,29 @@ def main():
     parser.add_argument("--caddy-dir", type=Path, default=Path("/etc/caddy"))
     parser.add_argument("--caddy-binary", type=Path, default=Path("/usr/local/bin/caddy"))
     parser.add_argument("--init-system", choices=("systemd", "openrc"), default="systemd")
+    parser.add_argument("--certificate-timeout", type=int, default=180)
     commands = parser.add_subparsers(dest="command", required=True)
     for action in ("setup", "validate-input"):
         setup = commands.add_parser(action)
-        setup.add_argument("--domain", required=True)
         setup.add_argument("--server", required=True)
         setup.add_argument("--https-port", type=int, default=443)
         setup.add_argument("--reader-user", default="root")
-    for command in ("refresh", "urls", "status", "reset-token", "disable"):
+    for command in ("refresh", "urls", "status", "reset-token", "disable", "check-caddy"):
         commands.add_parser(command)
     args = parser.parse_args()
     try:
         if args.command == "validate-input":
-            hostname(args.domain, domain_only=True)
-            hostname(args.server)
+            public_ip(args.server)
             port_number(args.https_port)
+            return 0
+        if args.command == "check-caddy":
+            require_caddy_version(args)
             return 0
         with locked(args.settings):
             if args.command == "setup":
+                require_caddy_version(args)
                 old = load_settings(args) if args.settings.exists() else {}
-                settings = {"version": 1, "enabled": True, "server": hostname(args.server),
-                            "domain": hostname(args.domain, domain_only=True), "https_port": port_number(args.https_port),
+                settings = {"version": 2, "enabled": True, "server": public_ip(args.server), "https_port": port_number(args.https_port),
                             "token": old["token"] if old.get("enabled") else secrets.token_hex(32), "reader_user": args.reader_user}
                 report = apply_settings(args, settings)
                 print(json_text(report))
@@ -623,6 +721,9 @@ def main():
             elif args.command == "reset-token":
                 if not settings.get("enabled"):
                     raise SubscriptionError("订阅已关闭，请先运行 sb sub setup")
+                if settings.get("version", 1) < 2:
+                    raise SubscriptionError("请先运行 sb sub setup 将旧域名订阅切换为 IP HTTPS")
+                require_caddy_version(args)
                 settings["token"] = secrets.token_hex(32)
                 apply_settings(args, settings)
                 print_urls(settings)
