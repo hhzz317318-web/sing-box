@@ -7,6 +7,7 @@ UUID = "bf000d23-0752-40b4-affe-68f7707a9661"
 PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 PRIVATE_SENTINEL = "NEVER-EXPORT-SERVER-PRIVATE-KEY"
 PASSWORD = "test:@/+#&?中文"
+PUBLIC_IP = "93.184.216.34"
 
 
 def fixture(root):
@@ -17,7 +18,7 @@ def fixture(root):
     for path in (args.settings.parent, args.conf_dir, args.output_dir, args.caddy_dir / "233boy", args.caddy_dir / "sites"):
         path.mkdir(parents=True, exist_ok=True)
     (args.caddy_dir / "Caddyfile").write_text("import " + str(args.caddy_dir) + "/sites/*.conf\n", encoding="utf-8")
-    settings = {"version": 1, "enabled": True, "server": "203.0.113.10", "domain": "sub.example.com",
+    settings = {"version": 2, "enabled": True, "server": PUBLIC_IP,
                 "https_port": 443, "token": "a" * 64, "reader_user": "root"}
 
     def save(name, inbound, reality=False):

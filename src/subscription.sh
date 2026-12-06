@@ -14,17 +14,18 @@ subscription_python() {
             echo "本机订阅需要 Python 3.9 或更新版本。" >&2
             return 1
         }
-        return 0
+        python3 -c 'import ssl,sys; sys.exit(not ssl.create_default_context().get_ca_certs())' && return 0
     fi
-    echo "安装本地订阅所需的 Python 3..."
+    echo "安装本地订阅所需的 Python 3 与 CA 根证书..."
     case $cmd in
-    *apt-get) apt-get update && apt-get install -y python3 ;;
-    *yum) yum install -y python3 ;;
-    *zypper) zypper --non-interactive install python3 ;;
-    *apk) apk add python3 ;;
+    *apt-get) apt-get update && apt-get install -y python3 ca-certificates ;;
+    *yum) yum install -y python3 ca-certificates ;;
+    *zypper) zypper --non-interactive install python3 ca-certificates ;;
+    *apk) apk add python3 ca-certificates ;;
     *) return 1 ;;
     esac
-    python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' && \
+        python3 -c 'import ssl,sys; sys.exit(not ssl.create_default_context().get_ca_certs())'
 }
 
 subscription_run() {
@@ -49,23 +50,32 @@ subscription_auto_refresh() {
     return 0
 }
 
+subscription_detect_ip() {
+    local sub_family sub_lookup sub_response sub_candidate
+    for sub_family in -4 -6; do
+        for sub_lookup in https://one.one.one.one/cdn-cgi/trace https://api64.ipify.org; do
+            sub_response=$(wget "$sub_family" --timeout=8 --tries=1 -qO- "$sub_lookup") || continue
+            if [[ $sub_lookup == *cdn-cgi/trace ]]; then
+                sub_candidate=$(sed -n 's/^ip=//p' <<<"$sub_response")
+            else
+                sub_candidate=$sub_response
+            fi
+            if subscription_run validate-input --server "$sub_candidate" >/dev/null 2>&1; then
+                echo "$sub_candidate"
+                return 0
+            fi
+        done
+    done
+    echo "自动识别公网 IP 失败，请运行 sb sub setup 公网IP 显式指定。" >&2
+    return 1
+}
+
 subscription_setup() {
-    subscription_python || { echo "Python 3 安装失败。" >&2; return 1; }
-    local sub_domain=$1 sub_server=$2 sub_port=${3:-$is_https_port} sub_reader=root
-    if [[ ! $sub_domain ]]; then
-        echo "请准备一个独立订阅域名，解析到本台 VPS，并开放 HTTPS 与证书验证所用端口。"
-        read -r -p "订阅域名（例如 sub.example.com）: " sub_domain
-    fi
-    [[ $sub_domain ]] || { echo "缺少域名。用法: sb sub setup 域名 [节点公网IP或域名] [HTTPS端口]" >&2; return 1; }
-    if [[ ! $sub_server && -f $is_sub_settings ]]; then
-        sub_server=$(subscription_value server)
-    fi
-    if [[ ! $sub_server ]]; then
-        get_ip
-        sub_server=$ip
-    fi
-    [[ $sub_server ]] || { echo "无法获取公网地址，请显式填写节点地址。" >&2; return 1; }
-    subscription_run validate-input --domain "$sub_domain" --server "$sub_server" --https-port "$sub_port" || return 1
+    subscription_python || { echo "订阅依赖检查失败。" >&2; return 1; }
+    [[ $# -le 2 ]] || { echo "用法: sb sub setup [公网IP] [HTTPS端口]，不再需要域名。" >&2; return 1; }
+    local sub_server=$1 sub_port=${2:-$is_https_port} sub_reader=root
+    [[ $sub_server ]] || sub_server=$(subscription_detect_ip) || return 1
+    subscription_run validate-input --server "$sub_server" --https-port "$sub_port" || return 1
 
     if [[ ! $is_caddy ]]; then
         if [[ -e $is_caddy_bin || -d $is_caddy_dir ]]; then
@@ -82,6 +92,7 @@ subscription_setup() {
         load caddy.sh
         caddy_config new
     fi
+    subscription_run check-caddy || return 1
     if [[ $is_systemd ]]; then
         sub_reader=$(systemctl show caddy --property=User --value)
         sub_reader=${sub_reader:-root}
@@ -89,8 +100,9 @@ subscription_setup() {
         sub_reader=$(python3 -c 'import re,sys; m=re.search(r"(?m)^command_user=([^\n]+)", open(sys.argv[1]).read()); print(m[1].strip(chr(34)+chr(39)).split(":")[0] if m else "root")' /etc/init.d/caddy)
         sub_reader=${sub_reader:-root}
     fi
-    echo "检查 Caddy 配置并启用订阅；Caddy 重启时，使用它的连接可能短暂中断。"
-    subscription_run setup --domain "$sub_domain" --server "$sub_server" --https-port "$sub_port" --reader-user "$sub_reader"
+    echo "使用公网 IP $sub_server 启用 HTTPS 订阅；Caddy 重启时，现有连接可能短暂中断。"
+    echo "首次申请证书最多等待 180 秒，后续由 Caddy 自动续期。"
+    subscription_run setup --server "$sub_server" --https-port "$sub_port" --reader-user "$sub_reader"
 }
 
 subscription() {

@@ -1,69 +1,74 @@
-# 本机聚合订阅
+# 本机聚合订阅：公网 IP + HTTPS
 
 基于 233boy/sing-box，保留原作者署名和 GPL-3.0 许可证。
-脚本安装、更新与迁移使用 `hhzz317318-web/sing-box` 的 Release；内核继续使用 SagerNet 官方发布。
-应先合并代码并等待验证、发布工作流成功，首次生成 `code.tar.gz` 与校验文件后再使用在线安装命令。
+脚本安装、更新和迁移使用本 fork 的 Release；sing-box 内核与 Caddy 使用各自官方发布。
+从 v1.22 起，订阅下载自动使用公网 IP，不需要域名、DNS 解析或手工导入证书。
 
 ## 运行要求
 
 - 原脚本所在的同一台 Linux VPS，仅收集 `/etc/sing-box/conf/*.json`。
-- 订阅模块需要 Python 3.9+，无需第三方 Python 包，不使用外部订阅转换服务。
-- 建议 Debian 11+ 或 Ubuntu 22.04+；沿用原脚本的 systemd / OpenRC 接口，其他发行版应先在测试 VPS 验证。
-- 一个独立域名，例如 `sub.example.com`，A/AAAA 记录指向 VPS。
-- 默认 HTTP 80 用于 ACME 验证，HTTPS 443 用于订阅。现有 Caddy 使用其他全局端口时沿用其设置，防火墙与安全组需允许对应端口。
-- 端口被其他服务占用时会报错。已有 Caddy 需要导入 `/etc/caddy/sites/*.conf`；原脚本生成的 Caddyfile 已包含该入口，不会覆盖手工维护的配置。
+- Python 3.9+、系统 CA 根证书、Caddy 2.11.1+，不使用第三方订阅转换服务。
+- 建议 Debian 11+ 或 Ubuntu 22.04+，沿用原脚本的 systemd / OpenRC 接口。
+- VPS 必须有可从公网访问的 IPv4 或 IPv6。安装时优先检测 IPv4，再尝试 IPv6；私网、回环、组播和文档保留地址不会被接受。
+- 默认 TCP 80 用于证书验证，TCP 443 用于 HTTPS 订阅，需在 VPS 防火墙及云平台安全组放行；节点端口另按安装输出放行。
+- 使用其他 HTTPS 端口时仍需让证书验证访问公网 TCP 80，或将公网 TCP 443 正确转发给 Caddy；证书验证不能改成任意公网端口。
+- 已有其他 Web 服务占用端口时会报错，不会接管其配置。已有 Caddy 需要导入 `/etc/caddy/sites/*.conf`。
 
 ## 全新安装
 
-这条命令会以 root 安装节点管理功能，并配置本机订阅。执行前替换订阅域名。
+下面的命令会以 root 安装节点、依赖和 Caddy，并默认开启公网 IP HTTPS 订阅：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --subscription-domain sub.example.com
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh)
 ```
 
-增加 `--subscription-address 203.0.113.10` 可指定节点公网地址，否则自动检测。
-订阅域名用于下载订阅，不会强制替换节点原有的 TLS 域名。
-暂不配置域名时，按原方式安装，之后运行 `sb sub setup`。
+不需要填写域名或 IP。检测失败或 NAT 出口特殊时，可以增加 `--subscription-address` 并在后面填写实际公网 IP。
+只安装节点、不配置订阅时，增加 `--no-subscription`。
+`--subscription` 可显式开启订阅，行为与默认相同。
+
+IP 探测通过 HTTPS 查询公网地址，不会上传节点内容、密码或私钥。
+节点自身原有的域名、SNI、传输和 TLS 配置不会被订阅下载地址强制替换。
 
 ## 迁移已有的 233boy 脚本
 
-这条命令仅备份并更新脚本文件，保留节点、密钥、日志和服务配置，不重装内核。
+这条命令备份并更新脚本，保留现有节点、密钥和服务配置，自动识别公网 IP 并启用 HTTPS 订阅：
 
 ```bash
 bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script
-sb sub setup sub.example.com
 ```
 
-备份位于 `/etc/sing-box/sh-backup-时间-随机数`。上游脚本原有的 `sb update sh` 仍从上游更新，所以首次迁移需使用上面的入口。
-切换后，`sb update sh` 使用本仓库已发布的新版本。
-回滚前先运行 `sb sub disable`，然后把对应备份目录的内容复制回 `/etc/sing-box/sh/`。
+备份位于 `/etc/sing-box/sh-backup-时间-随机数`。旧版域名订阅的设置只有在新 IP 证书通过校验后才完成迁移。
+迁移成功后，需要在客户端重新导入新的 IP 订阅 URL。旧域名的订阅路由会被替换，不再用于下载订阅。
+仅升级脚本、暂不迁移订阅时，增加 `--no-subscription`。
 
-## 使用本地安装包
+已经切换到本 fork 的用户，也可以先 `sb update sh`，再 `sb sub setup`。
+仅更新脚本不会自动更换旧版正在工作的域名路由；运行 setup 才会申请 IP 证书、切换下载入口。
+旧版 `--subscription-domain` 参数会明确报错，避免继续依赖域名。
 
-仓库尚未发布 Release 时，也可把本次提供的安装包与校验文件上传到 VPS。
-先检查 SHA256，再解压到独立目录，使用本地脚本入口。
-这里的“本地安装”指从当前目录读取脚本源码，Python 和官方 sing-box 内核等依赖仍可能需要联网下载。
+Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
+回滚前先 `sb sub disable`，再把对应备份目录的内容复制回 `/etc/sing-box/sh/`。
+
+## 使用 Release 安装包
+
+上传 `code.tar.gz` 与 `code.tar.gz.sha256` 到 VPS，校验后解压到独立目录：
 
 ```bash
-sha256sum -c sing-box-v1.21-code.tar.gz.sha256
-mkdir -p sing-box-v1.21
-tar -xzf sing-box-v1.21-code.tar.gz -C sing-box-v1.21
-cd sing-box-v1.21
-bash install.sh -l --subscription-domain sub.example.com
+sha256sum -c code.tar.gz.sha256
+mkdir -p sing-box-v1.22
+tar -xzf code.tar.gz -C sing-box-v1.22
+cd sing-box-v1.22
+bash install.sh -l
 ```
 
-已有节点时，将最后一条替换为以下迁移命令，保留节点和服务配置：
-
-```bash
-bash install.sh --upgrade-script -l --subscription-domain sub.example.com
-```
+已有节点时，最后一条改为 `bash install.sh --upgrade-script -l`。
+本地安装指从当前目录读取脚本源码，依赖和官方内核仍可能需要联网下载。
 
 ## 日常使用
 
-原菜单新增第 11 项“本机聚合订阅”，也可直接运行：
+原菜单第 11 项为“本机聚合订阅”。直接运行：
 
 ```bash
-sb sub setup sub.example.com 203.0.113.10 443
+sb sub setup
 sb sub urls
 sb sub refresh
 sb sub status
@@ -71,45 +76,60 @@ sb sub reset-token
 sb sub disable
 ```
 
-`setup` 的节点地址与 HTTPS 端口可省略，缺少域名时交互输入。
-重置令牌或关闭订阅会撤销旧下载链接，已导入客户端的节点凭据仍有效；要撤销节点访问，需要修改节点密码或 UUID。
-客户端自行设置订阅更新周期，服务端刷新不会主动推送。
+`setup` 自动识别公网 IP；也可按 `sb sub setup 公网IP HTTPS端口` 的顺序显式指定，两项均可省略。
+公网 IP 改变后重新运行 setup，客户端也需要导入新地址。
+重置令牌或关闭订阅只撤销订阅下载链接，已导入的节点凭据仍有效；要撤销节点访问，需要更改节点密码或 UUID。
+客户端自己设置订阅更新周期，服务端不会主动推送。
 
-## 客户端与协议范围
+## HTTPS 与自动续期
+
+IP 证书由 Let's Encrypt 的 `shortlived` ACME 配置签发，证书有效期约 160 小时。
+Caddy 持续运行时会自动管理续期，不需要额外的 cron 任务；请保留 Caddy 的证书存储目录并保持验证端口可达。
+参考 [Let's Encrypt IP 证书说明](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability/) 和 [Caddy ACME 配置](https://caddyserver.com/docs/caddyfile/directives/tls#acme)。
+
+首次 setup 会等待证书，校验证书链及 IP 地址均正确后才打印新的订阅链接。
+不会降级为 HTTP，也不会把不受信任的自签名证书视为签发成功。
+检测通过的节点连接参数仍可能有原脚本的自签名 TLS 设置，这与订阅下载的 HTTPS 证书用途不同。
+
+为兼容 IP 连接通常不发送 SNI 的客户端和 NAT 网络，脚本会在 Caddy 全局配置里添加带标记的 `default_sni 公网IP`。
+原全局选项会保留；如果用户已手动设置其他 default_sni，setup 会报错而不覆盖。
+关闭订阅时移除本模块管理的 default_sni，其他站点配置保留。
+
+如果证书未就绪或 Caddy 验证、启动失败，脚本会恢复旧订阅配置、令牌和 Caddyfile，并报告失败。
+节点安装已完成时仍保留节点；修复端口或证书问题后运行 `sb sub setup` 重试。
+可用 `journalctl -u caddy`（systemd）或对应 OpenRC 日志排查证书签发失败。
+
+## 四类客户端
 
 | 客户端 | 链接结尾 | 内容 |
 | --- | --- | --- |
 | v2rayN | `v2rayn.txt` | Base64 节点 URI 列表 |
 | Shadowrocket | `shadowrocket.txt` | Base64 节点 URI 列表 |
-| Clash Verge / Mihomo | `mihomo.yaml` | 节点、选择组与路由的完整配置 |
-| sing-box | `sing-box.json` | sing-box 1.12+ 的完整 TUN 配置 |
+| Clash Verge / Mihomo | `mihomo.yaml` | 节点、选择组和路由的完整配置 |
+| sing-box | `sing-box.json` | sing-box 1.12+ 完整 TUN 配置 |
 
-在客户端添加对应远程订阅 URL。Mihomo 文件使用合法 YAML 的 JSON 语法，无需 PyYAML。
-完整配置默认通过 PROXY 选择组转发，不包含按地区或站点分流规则，可选择节点或 DIRECT。
-sing-box 配置启用 TUN，桌面运行需要管理员权限，官方移动端由应用处理 VPN 权限。
+在客户端添加对应的远程订阅 URL。IPv6 地址会自动加方括号。
+Mihomo 文件使用合法 YAML 的 JSON 语法，无需 PyYAML。
+完整配置默认使用 PROXY 选择组，不含按地区或站点分流规则；桌面运行 TUN 配置需要相应的管理员权限。
 
 支持原脚本创建的 VLESS-REALITY、VMess、Shadowsocks/2022、Trojan、Hysteria2、TUIC、AnyTLS、带认证 SOCKS。
-客户端仍需支持相应协议，建议更新客户端及内核。不兼容节点会跳过并在报告中说明。
-
-- HTTP/H2 和 V2Ray QUIC 难以在所有客户端的 URI 中准确表达，因此只导出到完整配置：HTTP/H2 用于 Mihomo、sing-box，V2Ray QUIC 仅用于 sing-box。
-- WS、HTTPUpgrade 等回环节点需能找到原脚本管理的 Caddy 入口；导出使用公开域名和端口，不使用后端端口。
-- `no-auto-tls` 的手工代理入口无法自动推断，不会猜测后导出。
-- Direct 转发规则不作为节点导出；相同连接配置去重，不同凭据保留。
-- 直连 TLS 节点沿用原脚本的自签名证书设置并提示；订阅下载的 HTTPS 证书独立。
-- 删除最后一个节点后，URI 订阅为空，完整配置仅剩 DIRECT。客户端可能保留上次节点，需要查看其更新结果。
+HTTP/H2 只导出到能完整表达它的 Mihomo、sing-box 配置；V2Ray QUIC 仅导出到 sing-box。
+回环监听的 WS 等节点需要能找到原脚本管理的 Caddy 公开入口，手工 no-auto-tls 入口不会被猜测导出。
+Direct 转发不作为节点导出；相同连接配置去重，不同凭据保留。
+删除最后一个节点后 URI 订阅为空，完整配置只剩 DIRECT，客户端可能保留上次更新的节点。
 
 ## 安全与维护
 
-订阅链接包含节点凭据，请按密码保管。设置、令牌和报告位于 `/etc/sing-box/subscription/`，不在 Web 根目录。
+订阅 URL 含节点凭据，应按密码保管。设置、令牌和报告在 `/etc/sing-box/subscription/`，不在 Web 根目录。
 导出文件在 `/var/lib/sing-box-sub/public/`，默认仅 root 可读；非 root Caddy 仅获其用户组读取权限。
-Caddy 只响应四个精确令牌路径，其他路径返回 404，不提供目录列表，响应使用 `Cache-Control: private, no-store`。
-服务端私钥、证书私钥与其他本机配置不会进入订阅。
+只响应四个精确令牌路径，其他路径返回 404，不提供目录列表，响应使用 `Cache-Control: private, no-store`。
+服务端私钥、证书私钥和其他本机配置不会进入订阅。
 
-脚本操作结束后自动刷新；直接编辑配置文件后运行 `sb sub refresh`。
-节点 JSON 损坏时保留旧订阅，修复后再刷新。用 `sb sub status` 查看兼容性报告。
-刷新静态文件不重启 Caddy；开启、重新配置、重置令牌和关闭需要重启 Caddy，可能短暂中断现有连接。
-重启前验证完整配置，失败时恢复旧文件和令牌。证书签发、DNS 与公网可达性仍需在 VPS 验证。
-卸载脚本前关闭订阅路由并删除导出凭据。
+脚本操作结束后自动刷新，直接编辑配置后运行 `sb sub refresh`。
+节点 JSON 损坏时保留旧订阅；兼容性报告可用 `sb sub status` 查看。
+刷新静态文件不重启 Caddy；setup、重置令牌和关闭订阅会重启 Caddy，可能短暂中断其现有连接。
+手工重建 Caddyfile 或运行 fix-caddyfile 后，请重新运行 setup，以恢复 IP 连接所需的默认 SNI 配置。
+卸载脚本前先关闭订阅路由并删除导出凭据。
 
 ## 开发验证
 
@@ -118,8 +138,8 @@ python3 -m unittest discover -s tests -v
 python3 tests/verify_native.py --download-tools
 ```
 
-第一条检查协议映射、私钥隔离、特殊字符、IPv6、删除、配置损坏与回滚。
-第二条在 Linux 使用官方 sing-box、Mihomo、Caddy 验证配置，并在回环 HTTP 服务上验证令牌与路径隔离。
-也可通过 `--sing-box`、`--mihomo`、`--caddy` 指定已有二进制。
-测试使用合成凭据和文档保留地址，不连接生产节点。
-真实 v2rayN、Shadowrocket 导入和四端连接仍需在目标设备及测试 VPS 验收。
+单元与 Linux Bash 测试覆盖 IP 检测回退、迁移、凭据隔离、证书就绪检查和配置回滚。
+官方内核验证包括真实 Caddy 配置中的 ACME IP/shortlived 策略、IPv4/IPv6 HTTPS、正确证书信任、错误 IP/不受信任证书拒绝、路径隔离和令牌撤销。
+回环 HTTPS 使用只存在于临时目录的测试 CA，不安装到系统信任库，也不向公共 CA 申请测试证书。
+可通过 `--sing-box`、`--mihomo`、`--caddy` 指定已有二进制。
+真实公网 IP 证书签发、Linux 服务生命周期及四端实际连接仍需要在目标 VPS 和客户端验收。

@@ -23,7 +23,7 @@ show_help() {
             "   qr [name]                                       二维码信息"
             "   url [name]                                      URL 信息"
             "   sub                                             本机聚合订阅菜单"
-            "   sub setup [domain] [address] [port]             开启 HTTPS 订阅"
+            "   sub setup [public-ip] [port]                    自动识别公网 IP 并开启 HTTPS 订阅"
             "   sub urls                                        显示四类客户端订阅链接"
             "   sub refresh                                     刷新订阅并查看兼容性报告"
             "   sub reset-token                                 重置令牌，旧链接失效"

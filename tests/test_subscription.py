@@ -1,11 +1,14 @@
 import base64
+from contextlib import redirect_stdout
 import copy
 import hashlib
 import importlib.util
 import json
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
+import ssl
 import sys
 import tempfile
 import unittest
@@ -13,7 +16,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fixtures import fixture, PASSWORD, PRIVATE_SENTINEL, PUBLIC_KEY
+from fixtures import fixture, PASSWORD, PRIVATE_SENTINEL, PUBLIC_KEY, PUBLIC_IP
 
 spec = importlib.util.spec_from_file_location("subscription", Path(__file__).parents[1] / "src" / "subscription.py")
 sub = importlib.util.module_from_spec(spec)
@@ -25,6 +28,9 @@ class SubscriptionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.args, self.settings = fixture(self.temp.name)
+        self.tls_check = patch.object(sub, "wait_for_https")
+        self.mock_tls = self.tls_check.start()
+        self.addCleanup(self.tls_check.stop)
 
     def test_all_protocols_and_client_counts(self):
         outputs, report = sub.render(self.args, self.settings)
@@ -141,15 +147,119 @@ class SubscriptionTests(unittest.TestCase):
     def test_failed_validation_restores_all_previous_files(self):
         outputs, site = self.prepare_old_deployment()
         old_site = site.read_text(encoding="utf-8")
+        old_global = (self.args.caddy_dir / "Caddyfile").read_text(encoding="utf-8")
         changed = dict(self.settings, token="b" * 64)
         restart = Mock()
         with patch.object(sub.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "caddy")):
             with self.assertRaises(sub.SubscriptionError):
                 sub.apply_settings(self.args, changed, restart)
         self.assertEqual(site.read_text(encoding="utf-8"), old_site)
+        self.assertEqual((self.args.caddy_dir / "Caddyfile").read_text(encoding="utf-8"), old_global)
         self.assertEqual(json.loads(self.args.settings.read_text(encoding="utf-8")), self.settings)
         self.assertEqual((self.args.output_dir / "mihomo.yaml").read_text(encoding="utf-8"), outputs["mihomo.yaml"])
         restart.assert_not_called()
+        self.mock_tls.assert_not_called()
+
+    def test_ip_https_uses_public_acme_profile_and_ipv6_urls(self):
+        site = sub.caddy_site(self.args, self.settings)
+        self.assertIn("https://" + PUBLIC_IP + ":443 {", site)
+        self.assertIn("issuer acme https://acme-v02.api.letsencrypt.org/directory", site)
+        self.assertIn("profile shortlived", site)
+        self.assertNotIn("tls internal", site)
+        value = dict(self.settings, server="2606:4700:4700::1111", https_port=8443)
+        with redirect_stdout(StringIO()) as captured:
+            sub.print_urls(value)
+        self.assertEqual(captured.getvalue().count("https://[2606:4700:4700::1111]:8443/sub/"), 4)
+
+    def test_only_public_ip_is_accepted_for_subscription(self):
+        for value in ("sub.example.com", "10.0.0.1", "127.0.0.1", "::1", "203.0.113.1", "224.0.0.1", "fe80::1%eth0", "https://" + PUBLIC_IP):
+            with self.subTest(value=value), self.assertRaises(sub.SubscriptionError):
+                sub.public_ip(value)
+        self.assertEqual(sub.public_ip(PUBLIC_IP), PUBLIC_IP)
+        self.assertEqual(sub.public_ip("[2606:4700:4700::1111]"), "2606:4700:4700::1111")
+
+    def test_managed_sni_preserves_global_settings_and_is_removed_on_disable(self):
+        original = "# custom\n{\n admin off\n http_port 80\n}\nimport /etc/caddy/sites/*.conf\n"
+        updated = sub.caddy_ip_defaults(original, self.settings)
+        self.assertIn("  default_sni " + PUBLIC_IP, updated)
+        self.assertIn(" admin off\n http_port 80\n", updated)
+        self.assertEqual(sub.caddy_ip_defaults(updated, self.settings), updated)
+        self.assertEqual(sub.caddy_ip_defaults(updated, dict(self.settings, enabled=False)), original)
+        changed = sub.caddy_ip_defaults(updated, dict(self.settings, server="1.1.1.1"))
+        self.assertIn("default_sni 1.1.1.1", changed)
+        self.assertNotIn("default_sni " + PUBLIC_IP, changed)
+
+    def test_user_managed_sni_conflict_is_not_overwritten(self):
+        with self.assertRaises(sub.SubscriptionError):
+            sub.caddy_ip_defaults("{\n default_sni existing.example.com\n}\n", self.settings)
+
+    def test_unready_certificate_restores_settings_routes_and_global_options(self):
+        _, site = self.prepare_old_deployment()
+        old_site = site.read_text(encoding="utf-8")
+        main = self.args.caddy_dir / "Caddyfile"
+        old_main = main.read_text(encoding="utf-8")
+        self.mock_tls.side_effect = sub.SubscriptionError("HTTPS IP 证书未就绪")
+        restart = Mock()
+        with patch.object(sub.subprocess, "run"):
+            with self.assertRaisesRegex(sub.SubscriptionError, "HTTPS IP 证书未就绪"):
+                sub.apply_settings(self.args, dict(self.settings, token="b" * 64), restart)
+        self.assertEqual(restart.call_count, 2)
+        self.assertEqual(site.read_text(encoding="utf-8"), old_site)
+        self.assertEqual(main.read_text(encoding="utf-8"), old_main)
+        self.assertEqual(json.loads(self.args.settings.read_text(encoding="utf-8")), self.settings)
+
+    def test_existing_domain_subscription_migrates_to_ip_without_touching_nodes(self):
+        old = dict(self.settings, version=1, domain="sub.old.example")
+        sub.atomic_write(self.args.settings, sub.json_text(old))
+        site = self.args.caddy_dir / "sites" / "sing-box-subscription.conf"
+        site.write_text("sub.old.example:443 { respond 404 }\n", encoding="utf-8")
+        before = {path.name: path.read_bytes() for path in self.args.conf_dir.glob("*.json")}
+        arguments = ["subscription.py", "--settings", str(self.args.settings), "--conf-dir", str(self.args.conf_dir),
+                     "--output-dir", str(self.args.output_dir), "--caddy-dir", str(self.args.caddy_dir),
+                     "setup", "--server", PUBLIC_IP]
+        successful = subprocess.CompletedProcess([], 0, stdout="v2.11.9", stderr="")
+        with patch.object(sys, "argv", arguments), patch.object(sub.subprocess, "run", return_value=successful), redirect_stdout(StringIO()) as output:
+            self.assertEqual(sub.main(), 0)
+        saved = json.loads(self.args.settings.read_text(encoding="utf-8"))
+        self.assertEqual(saved["version"], 2)
+        self.assertNotIn("domain", saved)
+        self.assertEqual(saved["token"], old["token"])
+        self.assertNotIn("sub.old.example", site.read_text(encoding="utf-8"))
+        self.assertEqual(output.getvalue().count("https://" + PUBLIC_IP + "/sub/"), 4)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in self.args.conf_dir.glob("*.json")})
+
+    def test_cancelling_certificate_wait_restores_previous_configuration(self):
+        _, site = self.prepare_old_deployment()
+        original_site = site.read_text(encoding="utf-8")
+        caddyfile = self.args.caddy_dir / "Caddyfile"
+        original_caddyfile = caddyfile.read_text(encoding="utf-8")
+        changed = dict(self.settings, token="b" * 64)
+        def cancel_wait(*args):
+            self.assertEqual(json.loads(self.args.settings.read_text(encoding="utf-8")), self.settings)
+            raise KeyboardInterrupt
+        self.mock_tls.side_effect = cancel_wait
+        restart = Mock()
+        with patch.object(sub.subprocess, "run"), self.assertRaisesRegex(sub.SubscriptionError, "操作已取消"):
+            sub.apply_settings(self.args, changed, restart)
+        self.assertEqual(restart.call_count, 2)
+        self.assertEqual(site.read_text(encoding="utf-8"), original_site)
+        self.assertEqual(caddyfile.read_text(encoding="utf-8"), original_caddyfile)
+        self.assertEqual(json.loads(self.args.settings.read_text(encoding="utf-8")), self.settings)
+
+    def test_legacy_links_remain_readable_until_explicit_migration(self):
+        with redirect_stdout(StringIO()) as output:
+            sub.print_urls(dict(self.settings, version=1, domain="sub.old.example"))
+        self.assertIn("sb sub setup", output.getvalue())
+        self.assertEqual(output.getvalue().count("https://sub.old.example/sub/"), 4)
+
+    def test_caddy_version_guard_rejects_older_builds(self):
+        for version, accepted in (("v2.10.2", False), ("v2.11.0-beta.2", False), ("v2.11.1", True), ("v2.11.9 abc", True)):
+            with self.subTest(version=version), patch.object(sub.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=version)):
+                if accepted:
+                    sub.require_caddy_version(self.args)
+                else:
+                    with self.assertRaises(sub.SubscriptionError):
+                        sub.require_caddy_version(self.args)
 
     def test_failed_restart_restores_token_and_restarts_old_config(self):
         _, site = self.prepare_old_deployment()
@@ -189,6 +299,17 @@ class SubscriptionTests(unittest.TestCase):
         sub.write_outputs(self.args, self.settings, outputs, report)
         self.assertEqual((self.args.output_dir / "v2rayn.txt").stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.args.settings.parent / "report.json").stat().st_mode & 0o777, 0o600)
+
+
+class HTTPSVerificationTests(unittest.TestCase):
+    def test_disabling_certificate_or_ip_verification_is_rejected(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with patch.object(sub.socket, "create_connection") as connect:
+            with self.assertRaises(sub.SubscriptionError):
+                sub.wait_for_https({"server": PUBLIC_IP, "https_port": 443}, context=context)
+        connect.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -71,7 +71,8 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=hhzz317318-web/sing-box
-is_pkg="wget tar bash python3"
+is_pkg="wget tar bash python3 ca-certificates"
+subscription_auto=1
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
 [[ $cmd =~ apk ]] && is_pkg="$is_pkg gcompat jq"
 is_config_json=$is_core_dir/config.json
@@ -128,8 +129,9 @@ show_help() {
     echo -e "  -l, --local-install             本地获取安装脚本, 使用当前目录"
     echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
     echo -e "  -v, --core-version <ver>        自定义 $is_core_name 版本, e.g., -v v1.8.13"
-    echo -e "  --subscription-domain <domain> 安装后启用本机 HTTPS 订阅（需要独立域名）"
-    echo -e "  --subscription-address <addr>  节点公网地址，默认自动获取"
+    echo -e "  --subscription                  启用公网 IP HTTPS 订阅（默认启用，自动识别 IP）"
+    echo -e "  --no-subscription               仅安装或迁移节点脚本，不配置订阅"
+    echo -e "  --subscription-address <ip>    手动指定公网 IP，默认自动获取"
     echo -e "  --upgrade-script               迁移已有脚本到本仓库，保留节点、密钥与服务配置"
     echo -e "  -h, --help                      显示此帮助界面\n"
 
@@ -296,9 +298,15 @@ pass_args() {
             show_help
             ;;
         --subscription-domain)
-            [[ $2 ]] || err "--subscription-domain 缺少域名"
-            subscription_domain=$2
-            shift 2
+            err "新版订阅无需域名，请移除 --subscription-domain；默认自动识别公网 IP 并启用 HTTPS 订阅"
+            ;;
+        --subscription)
+            subscription_auto=1
+            shift
+            ;;
+        --no-subscription)
+            subscription_auto=0
+            shift
             ;;
         --subscription-address)
             [[ $2 ]] || err "--subscription-address 缺少节点地址"
@@ -340,7 +348,7 @@ main() {
     if [[ $upgrade_script ]]; then
         [[ -d $is_sh_dir && -d $is_conf_dir && -f $is_core_bin ]] || err "未找到可迁移的现有安装"
         [[ $is_core_file || $is_core_ver ]] && err "脚本迁移不能与内核选项同时使用"
-        install_pkg wget tar bash python3
+        install_pkg wget tar bash python3 ca-certificates
         [[ -f $is_pkg_ok ]] || exit_and_del_tmpdir
         mkdir -p "$tmpdir/staged"
         if [[ $local_install ]]; then
@@ -365,10 +373,11 @@ main() {
         }
         chmod +x "$is_sh_dir/sing-box.sh"
         msg ok "脚本迁移完成，节点与服务配置已保留。备份: $script_backup"
-        if [[ $subscription_domain ]]; then
-            [[ $subscription_address ]] || get_ip
-            "$is_sh_bin" sub setup "$subscription_domain" "${subscription_address:-$ip}" || \
-                warn "订阅未启用，请使用 sb sub setup 重新配置"
+        if [[ $subscription_auto == 1 ]]; then
+            "$is_sh_bin" sub setup ${subscription_address:+"$subscription_address"} || {
+                warn "脚本迁移完成，现有节点已保留，但 HTTPS 订阅未启用，请使用 sb sub setup 重试"
+                exit_and_del_tmpdir
+            }
         fi
         exit_and_del_tmpdir ok
     fi
@@ -511,9 +520,10 @@ main() {
     # wait for background tasks (e.g., OpenRC service start)
     wait
     load subscription.sh
-    if [[ $subscription_domain ]]; then
-        subscription_setup "$subscription_domain" "${subscription_address:-$ip}" || {
-            warn "节点安装完成，但订阅未启用。请使用 sb sub setup 重新配置。"
+    if [[ $subscription_auto == 1 ]]; then
+        subscription_setup ${subscription_address:+"$subscription_address"} || {
+            warn "节点安装完成，但 HTTPS 订阅未启用。请使用 sb sub setup 重试。"
+            exit_and_del_tmpdir
         }
     else
         echo "本机聚合订阅已集成。运行 sb sub setup 配置四类客户端的订阅链接。"
@@ -523,4 +533,4 @@ main() {
 }
 
 # start.
-main $@
+main "$@"

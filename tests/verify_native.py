@@ -4,18 +4,19 @@ import argparse
 import contextlib
 import gzip
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import build_opener, ProxyHandler, Request, urlopen
+from urllib.request import Request, urlopen
 
 from fixtures import fixture
 from test_subscription import sub
@@ -64,42 +65,72 @@ def run(command, environment):
     return result.stdout.strip()
 
 
-OPENER = build_opener(ProxyHandler({}))
-
-
-def get(url):
-    try:
-        with OPENER.open(url, timeout=2) as response:
-            return response.status, response.read(), response.headers
-    except HTTPError as response:
-        return response.code, response.read(), response.headers
+class LoopbackHTTPSConnection(http.client.HTTPSConnection):
+    """Use a local socket while validating the certificate against the public IP."""
+    def connect(self):
+        connection = socket.create_connection(("127.0.0.1", self.port), self.timeout)
+        self.sock = self._context.wrap_socket(connection, server_hostname=self.host)
 
 
 @contextlib.contextmanager
-def running_caddy(binary, directory, body, environment):
+def running_caddy(binary, directory, site, settings, environment):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     config = directory / "Caddyfile.test"
-    config.write_text("{\n admin off\n auto_https off\n}\nhttp://127.0.0.1:" + str(port) + " " + body,
-                      encoding="utf-8")
+    ca_root = directory / ("test-ca-" + str(port))
+    production_issuer = "  tls {\n    issuer acme " + sub.ACME_DIRECTORY + " {\n      profile shortlived\n    }\n  }\n"
+    assert site.count(production_issuer) == 1
+    # The real ACME policy is validated separately; the loopback test CA never
+    # contacts a public CA and skip_install_trust prevents system trust changes.
+    site = site.replace(production_issuer, "  tls internal\n")
+    site = site.replace("https://" + sub.authority(settings["server"], settings["https_port"]),
+                        "https://" + sub.authority(settings["server"], port), 1)
+    content = ('{\n admin off\n auto_https disable_redirects\n skip_install_trust\n'
+               ' storage file_system {\n  root "' + ca_root.as_posix() + '"\n }\n}\n' + site)
+    config.write_text(sub.caddy_ip_defaults(content, settings), encoding="utf-8")
     log_path = directory / "caddy-test.log"
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.Popen([str(binary), "run", "--config", str(config), "--adapter", "caddyfile"],
                                    env=environment, stdout=log, stderr=log,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
+            certificate = ca_root / "pki/authorities/local/root.crt"
             for _ in range(80):
                 if process.poll() is not None:
                     raise RuntimeError(log_path.read_text(encoding="utf-8"))
-                try:
-                    get("http://127.0.0.1:" + str(port) + "/")
+                if certificate.is_file():
                     break
-                except (URLError, ConnectionError, TimeoutError):
-                    time.sleep(0.1)
+                time.sleep(0.1)
             else:
-                raise RuntimeError("Loopback Caddy did not become ready")
-            yield "http://127.0.0.1:" + str(port)
+                raise RuntimeError("Loopback Caddy did not create the test CA")
+            context = ssl.create_default_context(cafile=str(certificate))
+            local_settings = dict(settings, https_port=port)
+            sub.wait_for_https(local_settings, timeout=8, context=context)
+
+            # A self-signed/untrusted chain must never count as production success.
+            try:
+                sub.wait_for_https(local_settings, timeout=0.2)
+            except sub.SubscriptionError:
+                pass
+            else:
+                raise RuntimeError("Untrusted HTTPS certificate was accepted")
+            try:
+                sub.wait_for_https(dict(local_settings, server="1.1.1.1"), timeout=0.2, context=context)
+            except sub.SubscriptionError:
+                pass
+            else:
+                raise RuntimeError("Wrong IP certificate was accepted")
+
+            def get(path):
+                connection = LoopbackHTTPSConnection(settings["server"], port=port, timeout=3, context=context)
+                try:
+                    connection.request("GET", path)
+                    response = connection.getresponse()
+                    return response.status, response.read(), response.headers
+                finally:
+                    connection.close()
+            yield get
         finally:
             process.terminate()
             try:
@@ -121,27 +152,31 @@ def verify(binaries, root):
     site = args.caddy_dir / "sites" / "sing-box-subscription.conf"
     site.write_text(sub.caddy_site(args, settings), encoding="utf-8")
     # Adapt validates the production HTTPS routing without starting a TLS service.
-    run([caddy, "adapt", "--config", site, "--adapter", "caddyfile", "--validate"], environment)
-    body = sub.caddy_site(args, settings).split(" {", 1)[1]
-    body = "{" + body
-    with running_caddy(caddy, root, body, environment) as base:
+    adapted = json.loads(run([caddy, "adapt", "--config", site, "--adapter", "caddyfile", "--validate"], environment))
+    policies = adapted["apps"]["tls"]["automation"]["policies"]
+    assert any(settings["server"] in policy.get("subjects", []) and any(
+        issuer.get("module") == "acme" and issuer.get("profile") == "shortlived"
+        and issuer.get("ca") == sub.ACME_DIRECTORY for issuer in policy.get("issuers", [])) for policy in policies)
+    with running_caddy(caddy, root, sub.caddy_site(args, settings), settings, environment) as get:
         for filename in sub.FILES:
-            status, content, headers = get(base + "/sub/" + settings["token"] + "/" + filename)
+            status, content, headers = get("/sub/" + settings["token"] + "/" + filename)
             assert status == 200, (filename, status)
             assert content == outputs[filename].encode("utf-8"), filename
             assert "no-store" in headers["Cache-Control"]
         for path in ("/", "/settings.json", "/report.json", "/sub/" + settings["token"] + "/",
                      "/sub/wrong/v2rayn.txt", "/sub/" + settings["token"] + "/../settings.json"):
-            assert get(base + path)[0] == 404, path
+            assert get(path)[0] == 404, path
     rotated = dict(settings, token="b" * 64)
-    body = "{" + sub.caddy_site(args, rotated).split(" {", 1)[1]
-    with running_caddy(caddy, root, body, environment) as base:
-        assert get(base + "/sub/" + settings["token"] + "/v2rayn.txt")[0] == 404
-        assert get(base + "/sub/" + rotated["token"] + "/v2rayn.txt")[0] == 200
+    with running_caddy(caddy, root, sub.caddy_site(args, rotated), rotated, environment) as get:
+        assert get("/sub/" + settings["token"] + "/v2rayn.txt")[0] == 404
+        assert get("/sub/" + rotated["token"] + "/v2rayn.txt")[0] == 200
+    ipv6 = dict(settings, server="2606:4700:4700::1111")
+    with running_caddy(caddy, root, sub.caddy_site(args, ipv6), ipv6, environment) as get:
+        assert get("/sub/" + ipv6["token"] + "/v2rayn.txt")[0] == 200
     return {"sing-box": run([sing_box, "version"], environment).splitlines()[0],
             "mihomo": run([mihomo, "-v"], environment).splitlines()[0],
             "caddy": run([caddy, "version"], environment).splitlines()[0],
-            "checks": "profile validation, exact HTTP routes, credential isolation, token rotation"}
+            "checks": "public IP ACME policy, IPv4/IPv6 HTTPS, certificate trust/IP verification, token routes and rotation"}
 
 
 def main():
