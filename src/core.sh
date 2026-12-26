@@ -1318,7 +1318,7 @@ get() {
     install-caddy)
         _green "\n安装 Caddy 实现自动配置 TLS.\n"
         load download.sh
-        download caddy
+        download caddy || return 1
         load systemd.sh
         install_service caddy &>/dev/null
         is_caddy=1
@@ -1594,7 +1594,7 @@ update() {
     if [[ $is_new_ver ]]; then
         msg "\n使用自定义版本更新 $is_show_name: $(_green $is_new_ver)\n"
     else
-        get_latest_version $is_update_name
+        get_latest_version "$is_update_name" || return 1
         [[ $is_run_ver == $latest_ver ]] && {
             msg "\n$is_show_name 当前已经是最新版本了.\n"
             exit
@@ -1602,10 +1602,20 @@ update() {
         msg "\n发现 $is_show_name 新版本: $(_green $latest_ver)\n"
         is_new_ver=$latest_ver
     fi
-    download $is_update_name $is_new_ver
+    download "$is_update_name" "$is_new_ver" || return 1
+    if [[ $is_update_name != sh ]] && ! update_restart_service "$is_update_name"; then
+        warn "新程序启动失败，正在恢复旧程序；节点配置未修改"
+        if ! download_restore; then
+            warn "自动恢复失败，请使用保留的备份检查服务"
+            return 1
+        fi
+        update_restart_service "$is_update_name" || warn "旧程序已恢复，但服务仍需检查"
+        return 1
+    fi
     msg "更新成功, 当前 $is_show_name 版本: $(_green $is_new_ver)\n"
     msg "$(_green 请查看更新说明: https://github.com/$is_update_repo/releases/tag/$is_new_ver)\n"
-    [[ $is_update_name != 'sh' ]] && manage restart $is_update_name &
+    [[ ! $is_download_backup ]] || msg "旧版本备份: $is_download_backup"
+    return 0
 }
 
 # main menu; if no prefer args.

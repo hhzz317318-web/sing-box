@@ -19,8 +19,10 @@ class ShellSubscriptionTests(unittest.TestCase):
 is_core_dir=$3
 is_sh_dir=$2
 is_conf_dir=$3/conf
+is_caddy_dir=$3/caddy
 source "$1"
 sub_python=$4
+mkdir -p "$is_core_dir/subscription"
 subscription_run() { "$sub_python" "$is_sh_dir/src/subscription.py" "$@"; }
 ''' + body
             return subprocess.run(["bash", "-c", script, "test", str(repo / "src/subscription.sh"),
@@ -94,6 +96,43 @@ subscription_python
 ''')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("依赖安装失败", result.stderr)
+
+    def test_read_only_commands_do_not_scan_or_refresh(self):
+        result = self.run_shell('''
+touch "$is_sub_settings"
+subscription_fingerprint() { echo UNEXPECTED_SCAN; return 1; }
+subscription_run() { echo UNEXPECTED_REFRESH; }
+for command in status info help version url sub subscription; do
+    subscription_watch_begin "$command"
+    subscription_auto_refresh
+done
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("UNEXPECTED", result.stdout + result.stderr)
+
+    def test_cancelled_mutation_does_not_refresh(self):
+        result = self.run_shell('''
+touch "$is_sub_settings"
+subscription_run() { echo UNEXPECTED_REFRESH; }
+subscription_watch_begin change
+subscription_auto_refresh
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("UNEXPECTED", result.stdout)
+
+    def test_node_change_refreshes_once_without_writing_configuration(self):
+        result = self.run_shell('''
+touch "$is_sub_settings"
+mkdir -p "$is_conf_dir"
+echo ORIGINAL >"$is_conf_dir/node.json"
+subscription_run() { echo REFRESHED; }
+subscription_watch_begin change
+echo CHANGED >"$is_conf_dir/node.json"
+subscription_auto_refresh
+[[ $(cat "$is_conf_dir/node.json") == CHANGED ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("REFRESHED"), 1)
 
 
 if __name__ == "__main__":
