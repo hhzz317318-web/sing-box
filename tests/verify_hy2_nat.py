@@ -6,6 +6,7 @@ iptables changes happen after a check that we left the host network namespace.
 No VPS, Internet connection, system firewall file or public CA is used.
 """
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -134,7 +135,7 @@ def verify(binary, directory):
     echo = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo)
     echo.daemon_threads = True
     threading.Thread(target=echo.serve_forever, daemon=True).start()
-    done, incoming = threading.Event(), set()
+    done, incoming, capture_errors = threading.Event(), set(), []
     capture = None
     try:
         peer_process = subprocess.Popen(["unshare", "--net", "--", sys.executable, __file__,
@@ -209,6 +210,12 @@ def verify(binary, directory):
                     packet = capture.recv(65535)
                 except socket.timeout:
                     continue
+                except OSError as error:
+                    # The peer namespace disappears on normal process exit,
+                    # which tears down the veth before communicate() returns.
+                    if not done.is_set() and error.errno != errno.ENETDOWN:
+                        capture_errors.append(str(error))
+                    return
                 if (len(packet) > 42 and packet[12:14] == b"\x08\x00" and packet[23] == 17 and
                         packet[26:30] == socket.inet_aton("10.233.0.2") and
                         packet[30:34] == socket.inet_aton("10.233.0.1")):
@@ -227,6 +234,7 @@ def verify(binary, directory):
                 raise RuntimeError(errors + (directory / "client.log").read_text())
         done.set()
         capture_thread.join(timeout=2)
+        assert not capture_errors, capture_errors
         assert len(incoming) >= 2, "Did not observe actual client port hopping: " + str(incoming)
         assert all(allocation["start"] <= number <= allocation["end"] for number in incoming), incoming
         assert run(["iptables", "-S", "INPUT"]) == original_filter

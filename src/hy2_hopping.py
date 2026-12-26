@@ -34,10 +34,10 @@ def port(value):
 
 
 def read_state(path):
-    if not path.exists():
-        return {"version": 1, "applied": False, "nodes": {}}
     if path.is_symlink():
         raise HoppingError("跳跃状态文件不能是符号链接")
+    if not path.exists():
+        return {"version": 1, "applied": False, "nodes": {}}
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
         if state["version"] != 1 or not isinstance(state["nodes"], dict) or not isinstance(state["applied"], bool):

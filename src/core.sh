@@ -1451,7 +1451,7 @@ info() {
         is_sha256=$(openssl x509 -noout -fingerprint -sha256 -in $is_core_dir/bin/tls.cer | sed 's/.*=//;s/://g')
         is_hy2_hop_params=
         if declare -F hy2_hopping_uri_params >/dev/null; then
-            is_hy2_hop_params=$(hy2_hopping_uri_params "$is_config_file" "$ip" "$port")
+            is_hy2_hop_params=$(hy2_hopping_uri_params "$is_config_name" "$ip" "$port")
         fi
         is_url="$is_protocol://$password@$is_addr:$port?alpn=h3&insecure=1&allowInsecure=1&pinSHA256=$is_sha256${is_hy2_hop_params:+&$is_hy2_hop_params}#233boy-$net-$is_addr"
         is_info_str=($is_protocol $is_addr $port $password tls h3 "true (设置, 固定证书>证书指纹(SHA-256): $is_sha256)")

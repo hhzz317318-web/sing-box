@@ -241,6 +241,19 @@ class HoppingTests(unittest.TestCase):
         self.assertEqual(self.before.read_text(), FILTER)
         self.assertEqual(self.node.read_bytes(), self.original_node)
 
+    def test_direct_uri_requires_matching_listener_and_ipv4(self):
+        state = self.setup()
+        expected = next(iter(state["nodes"].values()))
+        command = [sys.executable, str(Path(hop.__file__)), "--state-file", str(self.args.state_file),
+                   "uri", self.node.name, "--listen-port"]
+        for listener, address, active in ((30251, "93.184.216.34", True), (30252, "93.184.216.34", False),
+                                          (30251, "2606:4700::1111", False)):
+            result = subprocess.run(command + [str(listener), "--server", address], text=True,
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            value = "mport=" + str(expected["start"]) + "-" + str(expected["end"]) if active else ""
+            self.assertEqual(result.stdout.strip(), value)
+
     def test_backend_never_invokes_allow_deny_enable_or_user_rule_writes(self):
         backend = hop.UfwBackend()
         with patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="Status: active\n")) as run:

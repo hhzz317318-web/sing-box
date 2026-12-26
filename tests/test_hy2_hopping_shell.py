@@ -76,6 +76,29 @@ hy2_hopping_auto_setup() {
         self.assertNotIn("NAT_AFTER_SAVE", result.stdout)
         self.assertEqual(set(files), {"existing.json"})
 
+    def test_new_node_direct_link_uses_saved_new_filename(self):
+        result, _ = self.run_shell('''
+is_protocol=hysteria2
+net=hysteria2
+ip=93.184.216.34
+is_addr=$ip
+port=44771
+password=new-password
+is_config_name=Hysteria2-44771.json
+is_dont_show_info=1
+unset is_config_file
+openssl() { echo 'SHA256 Fingerprint=AA:BB'; }
+hy2_hopping_uri_params() {
+    [[ $1 == Hysteria2-44771.json && $2 == 93.184.216.34 && $3 == 44771 ]] && echo mport=42000-44999
+}
+unset -f info
+source "$is_sh_dir/src/core.sh"
+info
+echo "$is_url"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mport=42000-44999", result.stdout)
+
     def test_random_listener_excludes_stopped_nodes_and_hopping_ranges(self):
         result, _ = self.run_shell('''
 mkdir -p "${is_hy2_hopping_state%/*}"
