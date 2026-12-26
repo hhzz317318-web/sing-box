@@ -34,11 +34,13 @@ class UpdateTests(unittest.TestCase):
         (self.root / "config.json").write_text("{}")
         (self.root / "conf/node.json").write_text('{"uuid":"existing-node","password":"existing-password","listen_port":23456,"private_key":"keep-key"}')
         (self.root / "bin/tls.key").write_text("existing private certificate key")
+        (self.root / "hy2-hopping").mkdir()
+        (self.root / "hy2-hopping/state.json").write_text('{"version":1,"applied":true,"nodes":{"node.json:0":{"file":"node.json","index":0,"port":23456,"start":42000,"end":44999,"enabled":true}}}')
         (self.root / "sh/operator-note").write_text("keep local script file")
         (self.root / "caddy/Caddyfile").write_text("existing Caddy configuration")
         self.node_files = {path: path.read_bytes() for path in (
             self.root / "config.json", self.root / "conf/node.json", self.root / "bin/tls.key",
-            self.root / "caddy/Caddyfile")}
+            self.root / "caddy/Caddyfile", self.root / "hy2-hopping/state.json")}
         self.archive = self.root / "package.tar.gz"
         self.checksum = self.root / "checksum"
 

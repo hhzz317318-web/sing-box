@@ -515,6 +515,7 @@ main() {
     mkdir -p $is_conf_dir
 
     load core.sh
+    load hy2_hopping.sh
     # create a config
     add hy2
     # wait for background tasks (e.g., OpenRC service start)

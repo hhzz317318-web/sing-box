@@ -175,6 +175,13 @@ def running_caddy(binary, directory, site, settings, environment):
 def verify(binaries, root):
     sing_box, mihomo, caddy = binaries
     args, settings = fixture(root / "中文订阅 fixture")
+    hy2_file = args.conf_dir / "Hysteria2.json"
+    hy2_port = json.loads(hy2_file.read_text(encoding="utf-8"))["inbounds"][0]["listen_port"]
+    state_file = args.conf_dir.parent / "hy2-hopping/state.json"
+    state_file.parent.mkdir()
+    state_file.write_text(json.dumps({"version": 1, "applied": True, "nodes": {"Hysteria2.json:0": {
+        "file": "Hysteria2.json", "index": 0, "port": hy2_port,
+        "start": 42000, "end": 44999, "enabled": True}}}), encoding="utf-8")
     outputs, report = sub.render(args, settings)
     sub.write_outputs(args, settings, outputs, report)
     environment = dict(os.environ, XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"))
@@ -208,7 +215,7 @@ def verify(binaries, root):
     return {"sing-box": run([sing_box, "version"], environment).splitlines()[0],
             "mihomo": run([mihomo, "-v"], environment).splitlines()[0],
             "caddy": run([caddy, "version"], environment).splitlines()[0],
-            "checks": "public IP ACME policy, IPv4/IPv6 HTTPS, explicit system CA recovery, certificate trust/IP verification, token routes and rotation"}
+            "checks": "Hy2 hopping client fields, public IP ACME policy, IPv4/IPv6 HTTPS, explicit system CA recovery, certificate trust/IP verification, token routes and rotation"}
 
 
 def main():

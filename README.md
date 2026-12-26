@@ -8,6 +8,21 @@ bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/
 
 首次从原版 233boy 脚本迁移，或尚未成功开启 HTTPS 订阅时，请使用下方的完整迁移命令。
 
+# Hy2 端口跳跃（仅 IPv4）
+
+新建 Hy2 节点时，随机分配并保存**监听端口**和**连续 3000 个外部 UDP 端口**。每个节点只维护一条 IPv4 NAT 重定向规则，所有范围端口最终进入同一个 Hy2 监听端口；不会增加 sing-box 监听端口或进程。
+
+已有节点升级后保持原端口、密码、UUID 与密钥。升级完成后，用下面命令为已有 Hy2 节点分配跳跃范围并刷新已开启的订阅：
+
+```bash
+sb hy2-hop setup
+sb hy2-hop status
+```
+
+`setup` 会修改 `/etc/ufw/before.rules` 中本脚本管理的 NAT 部分，并在 UFW 已启用时重载、核验；重复执行沿用已保存范围。**UFW 放行规则由你自行配置**：脚本不执行 `ufw allow/deny`，不改 `user.rules` 或 `before6.rules`，也不启用防火墙。请自行保证目标监听端口的 UDP 入站可达；如有云安全组，外部 UDP 范围也需允许到达 VPS。
+
+UFW 未启用或缺少 `before.rules` 时只保存待应用的分配，订阅继续使用原单端口；准备好后再次执行 `sb hy2-hop setup`。IPv6 或域名地址的节点导出保持单端口。范围、关闭方法和客户端兼容性见 [Hy2 端口跳跃说明](docs/hy2-hopping.md)。
+
 # 一键安装（无需域名）
 
 在 VPS 的 **root 终端**执行下面命令。安装程序会自动识别公网 IP，生成四类客户端的 HTTPS 订阅链接，并由 Caddy 自动申请、续期 IP 证书。
@@ -38,7 +53,7 @@ sb sub urls
 
 基于 233boy/sing-box，增加同一台 VPS 的本机节点聚合订阅，面向 v2rayN、Shadowrocket、Clash Verge/Mihomo 和 sing-box。
 
-支持原节点菜单、本机生成、HTTPS 令牌链接、节点变更刷新、保留现有节点的脚本迁移。
+支持原节点菜单、本机生成、HTTPS 令牌链接、节点变更刷新、保留现有节点的脚本迁移，以及 Hy2 IPv4 端口跳跃。
 安装、使用、协议限制和验证方式见 [本机订阅说明](docs/subscription.md)。原作者署名与 GPL-3.0 许可证保留。
 
 # 介绍

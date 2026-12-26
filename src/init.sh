@@ -133,6 +133,7 @@ if [[ -f $is_caddy_bin && -d $is_caddy_dir && $is_caddy_service ]]; then
 fi
 
 load core.sh
+load hy2_hopping.sh
 load subscription.sh
 [[ ${#args[@]} == 0 ]] && args=(main)
 subscription_watch_begin "${args[0]}"
