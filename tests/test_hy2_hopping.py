@@ -29,6 +29,7 @@ class FakeBackend:
         self.reloads = 0
         self.validations = []
         self.verifications = []
+        self.applied_rules = []
 
     def active(self):
         return self.enabled
@@ -47,6 +48,9 @@ class FakeBackend:
         self.verifications.append(rules)
         if self.fail_verify and len(self.verifications) == 1:
             raise hop.HoppingError("simulated absent NAT rule")
+
+    def apply_owned(self, rules):
+        self.applied_rules.append(rules)
 
 
 class HoppingTests(unittest.TestCase):
@@ -172,6 +176,31 @@ class HoppingTests(unittest.TestCase):
         state = hop.configure(self.args, "disable", backend, occupied=set())
         self.assertEqual(self.before.read_text(), FILTER)
         self.assertFalse(next(iter(state["nodes"].values()))["enabled"])
+
+    def test_disabling_after_ufw_is_stopped_clears_only_owned_runtime_nat(self):
+        backend = FakeBackend()
+        self.setup(backend)
+        backend.enabled = False
+        reloads = backend.reloads
+        state = hop.configure(self.args, "disable", backend, occupied=set())
+        self.assertFalse(state["applied"])
+        self.assertEqual(backend.applied_rules[-1], [])
+        self.assertEqual(backend.verifications[-1], [])
+        self.assertEqual(backend.reloads, reloads)
+
+    def test_noflush_transaction_removes_only_marked_rules(self):
+        backend = hop.UfwBackend()
+        desired = "-A PREROUTING -p udp --dport 42000:44999 -m comment --comment sb-hy2-0123456789ab -j REDIRECT --to-ports 30251"
+        custom = "-A PREROUTING -p udp --dport 9000 -j REDIRECT --to-ports 9001"
+        with patch.object(backend, "run", return_value=SimpleNamespace(stdout=desired + "\n" + desired + "\n" + custom)) as run:
+            backend.apply_owned([desired])
+        command, transaction = run.call_args.args
+        self.assertEqual(command, ["iptables-restore", "--noflush"])
+        self.assertEqual(transaction.count("-D PREROUTING"), 2)
+        self.assertEqual(transaction.count("-A PREROUTING"), 1)
+        self.assertNotIn("--dport 9000", transaction)
+        self.assertNotIn("-F", transaction)
+        self.assertNotIn("*filter", transaction)
 
     def test_validation_failure_leaves_rules_state_and_nodes_unchanged(self):
         with self.assertRaises(hop.HoppingError):

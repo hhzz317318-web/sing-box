@@ -38,6 +38,8 @@ sb hy2-hop setup Hysteria2-30251.json
 sb hy2-hop sync
 ```
 
+UFW 默认重载可能保留内置 NAT 链里的旧条目。`setup` / `sync` 会通过只针对 `sb-hy2-` 标记规则的 NAT 事务去重、清理失效项，不清空 NAT 表或过滤链。手工运行 `ufw reload` 后可再执行一次 `sb hy2-hop sync`；关闭跳跃时，即使 UFW 已停用，也会清理本脚本遗留的运行规则。
+
 关闭全部节点的跳跃，移除本脚本的 NAT 规则并刷新订阅，节点继续使用原监听端口：
 
 ```bash

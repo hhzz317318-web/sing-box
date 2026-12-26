@@ -245,6 +245,22 @@ class UfwBackend:
     def reload(self):
         self.run(["ufw", "reload"])
 
+    @staticmethod
+    def owns(words):
+        return (words[:2] == ["-A", "PREROUTING"] and "--comment" in words and
+                re.fullmatch(r"sb-hy2-[0-9a-f]{12}", words[words.index("--comment") + 1]) is not None)
+
+    def apply_owned(self, rules):
+        # UFW normally restores with --noflush: deleted or repeated before.rules
+        # entries can linger in builtin NAT chains. Reconcile only our marked
+        # rules, in one NAT transaction; never flush a chain or touch filtering.
+        actual = self.run(["iptables", "-t", "nat", "-S", "PREROUTING"]).stdout
+        changes = [line.replace("-A ", "-D ", 1) for line in actual.splitlines()
+                   if self.owns(shlex.split(line))]
+        changes.extend(rules)
+        if changes:
+            self.run(["iptables-restore", "--noflush"], "*nat\n" + "\n".join(changes) + "\nCOMMIT\n")
+
     def verify(self, rules):
         for rule in rules:
             self.run(["iptables", "-t", "nat", "-C"] + shlex.split(rule)[1:])
@@ -252,7 +268,7 @@ class UfwBackend:
         owned = 0
         for line in actual.splitlines():
             words = shlex.split(line)
-            if "--comment" in words and words[words.index("--comment") + 1].startswith("sb-hy2-"):
+            if self.owns(words):
                 owned += 1
         if owned != len(rules):
             raise HoppingError("运行中的 Hy2 NAT 规则数量与保存的分配不一致")
@@ -304,6 +320,7 @@ def configure(args, action, backend=None, occupied=None):
         changed_rules = original is not None and desired != original
         wrote_rules = False
         reloaded = False
+        changed_runtime = False
         try:
             if changed_rules:
                 if active:
@@ -315,6 +332,7 @@ def configure(args, action, backend=None, occupied=None):
             if active and (changed_rules or not old.get("applied") or action == "setup"):
                 reloaded = True
                 backend.reload()
+                backend.apply_owned(nat_rules(state))
                 backend.verify(nat_rules(state))
             elif active:
                 # Detect an externally flushed runtime rule even when the
@@ -324,21 +342,30 @@ def configure(args, action, backend=None, occupied=None):
                 except (OSError, subprocess.SubprocessError, HoppingError):
                     reloaded = True
                     backend.reload()
+                    backend.apply_owned(nat_rules(state))
                     backend.verify(nat_rules(state))
+            elif old.get("applied") or action == "disable":
+                # Disabling UFW does not necessarily clear builtin NAT chains.
+                changed_runtime = True
+                backend.apply_owned([])
+                backend.verify([])
             if serialized != old_text:
                 atomic_write(args.state_file, serialized, private=True)
         except (OSError, subprocess.SubprocessError, HoppingError, KeyboardInterrupt) as error:
             if wrote_rules:
                 atomic_write(before, original)
-            if reloaded:
+            if reloaded or changed_runtime:
                 try:
-                    backend.reload()
-                    backend.verify(nat_rules(old))
+                    if reloaded:
+                        backend.reload()
+                    previous_rules = nat_rules(old) if reloaded or old.get("applied") else []
+                    backend.apply_owned(previous_rules)
+                    backend.verify(previous_rules)
                 except (OSError, subprocess.SubprocessError, HoppingError):
                     restored = copy.deepcopy(old)
                     restored["applied"] = False
                     atomic_write(args.state_file, json.dumps(restored) + "\n", private=True)
-                    raise HoppingError("规则文件已恢复，但 UFW 重载失败，请检查防火墙状态") from error
+                    raise HoppingError("规则文件已恢复，但运行中的 NAT 回滚失败，请检查防火墙状态") from error
             if old_text is None:
                 args.state_file.unlink(missing_ok=True)
             else:

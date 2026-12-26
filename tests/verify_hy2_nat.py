@@ -118,14 +118,15 @@ class Echo(socketserver.BaseRequestHandler):
 class NamespaceBackend(hop.UfwBackend):
     def __init__(self, before):
         self.before = before
+        self.enabled = True
 
     def active(self):
-        return True
+        return self.enabled
 
     def reload(self):
         # Exercise the real kernel NAT transaction without starting the host's
         # UFW service. File preservation and UFW calls are covered separately.
-        self.run(["iptables-restore"], hop.nat_table(self.before.read_text()))
+        self.run(["iptables-restore", "--noflush"], hop.nat_table(self.before.read_text()))
 
 
 def verify(binary, directory):
@@ -189,6 +190,12 @@ def verify(binary, directory):
         assert allocation["end"] - allocation["start"] + 1 == 3000
         assert len(hop.nat_rules(state)) == 1
         assert state["applied"]
+        assert hop.configure(args, "setup", backend) == state
+        # Model a manual UFW reload leaving another copy in the builtin chain.
+        backend.reload()
+        assert run(["iptables", "-t", "nat", "-S", "PREROUTING"]).count("sb-hy2-") == 2
+        assert hop.configure(args, "sync", backend) == state
+        assert run(["iptables", "-t", "nat", "-S", "PREROUTING"]).count("sb-hy2-") == 1
 
         server_config = directory / "server.json"
         server_config.write_text(json.dumps({"log": {"disabled": True}, "inbounds": [inbound],
@@ -243,12 +250,14 @@ def verify(binary, directory):
         assert users.read_text() == "ten operator-owned allow entries remain unchanged\n"
         assert before.read_text().endswith(original_before)
         assert hop.configure(args, "sync", backend) == state
+        backend.enabled = False
         disabled = hop.configure(args, "disable", backend)
         assert not hop.nat_rules(disabled)
         assert before.read_text() == original_before
         assert run(["iptables", "-S", "INPUT"]) == original_filter
         print(json.dumps({"result": "passed", "range_size": 3000, "observed_external_udp_ports": sorted(incoming),
                           "unchanged_input_rules": 10, "unchanged_existing_node_and_key": True,
+                          "noflush_reload_deduplicated": True, "inactive_ufw_disable_clears_nat": True,
                           "peer": json.loads(output.strip()), "isolation": "two disposable network namespaces"}))
     finally:
         done.set()
