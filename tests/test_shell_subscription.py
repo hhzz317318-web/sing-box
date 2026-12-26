@@ -100,12 +100,13 @@ subscription_python
     def test_read_only_commands_do_not_scan_or_refresh(self):
         result = self.run_shell('''
 touch "$is_sub_settings"
-subscription_fingerprint() { echo UNEXPECTED_SCAN; return 1; }
-subscription_run() { echo UNEXPECTED_REFRESH; }
+subscription_fingerprint() { echo UNEXPECTED_SCAN >>"$is_core_dir/calls"; return 1; }
+subscription_run() { echo UNEXPECTED_REFRESH >>"$is_core_dir/calls"; }
 for command in status info help version url sub subscription; do
     subscription_watch_begin "$command"
     subscription_auto_refresh
 done
+[[ ! -f $is_core_dir/calls ]] || cat "$is_core_dir/calls"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("UNEXPECTED", result.stdout + result.stderr)
@@ -113,9 +114,10 @@ done
     def test_cancelled_mutation_does_not_refresh(self):
         result = self.run_shell('''
 touch "$is_sub_settings"
-subscription_run() { echo UNEXPECTED_REFRESH; }
+subscription_run() { echo UNEXPECTED_REFRESH >>"$is_core_dir/calls"; }
 subscription_watch_begin change
 subscription_auto_refresh
+[[ ! -f $is_core_dir/calls ]] || cat "$is_core_dir/calls"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("UNEXPECTED", result.stdout)
@@ -125,11 +127,12 @@ subscription_auto_refresh
 touch "$is_sub_settings"
 mkdir -p "$is_conf_dir"
 echo ORIGINAL >"$is_conf_dir/node.json"
-subscription_run() { echo REFRESHED; }
+subscription_run() { echo REFRESHED >>"$is_core_dir/calls"; }
 subscription_watch_begin change
 echo CHANGED >"$is_conf_dir/node.json"
 subscription_auto_refresh
 [[ $(cat "$is_conf_dir/node.json") == CHANGED ]]
+cat "$is_core_dir/calls"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("REFRESHED"), 1)
