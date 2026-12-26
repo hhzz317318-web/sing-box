@@ -52,8 +52,40 @@ subscription_value() {
         "$is_sub_settings" "$1" 2>/dev/null
 }
 
+subscription_fingerprint() (
+    set -o pipefail
+    local sub_file
+    for sub_file in "$is_conf_dir"/*.json "$is_caddy_conf"/*.conf "$is_core_dir/bin/tls.cer"; do
+        [[ -f $sub_file ]] || continue
+        sha256sum -- "$sub_file" || return 1
+    done | sha256sum
+)
+
+subscription_watch_begin() {
+    is_sub_watch_active=
+    [[ -f $is_sub_settings ]] || return 0
+    # These commands cannot change node connection parameters. In particular,
+    # viewing URLs/status and manually refreshing must not trigger a second write.
+    case $1 in
+    sub | subscription | i | info | s | status | v | ver | version | h | help | --help | ip | url | qr | debug | log | bbr | dns | start | stop | r | restart | t | test | get-port | u | up | update | U | update.sh | bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
+        return 0 ;;
+    esac
+    is_sub_before=$(subscription_fingerprint) || {
+        echo "无法记录节点变更；操作后请运行 sb sub refresh。" >&2
+        return 0
+    }
+    is_sub_watch_pid=$BASHPID
+    is_sub_watch_active=1
+}
+
 subscription_auto_refresh() {
-    [[ -f $is_sub_settings && -f $is_sh_dir/src/subscription.py && $(type -P python3) ]] || return 0
+    [[ $is_sub_watch_active == 1 && $BASHPID == "$is_sub_watch_pid" && -f $is_sub_settings && -f $is_sh_dir/src/subscription.py && $(type -P python3) ]] || return 0
+    local sub_after
+    sub_after=$(subscription_fingerprint) || {
+        echo "无法检查节点变更，请运行 sb sub refresh。" >&2
+        return 0
+    }
+    [[ $sub_after != "$is_sub_before" ]] || return 0
     if ! subscription_run refresh >/dev/null; then
         echo "订阅刷新失败，请运行 sb sub refresh 检查。" >&2
     fi

@@ -109,6 +109,65 @@ class SubscriptionTests(unittest.TestCase):
         path.write_text('{ // comment\n "path": "https://example.com/a//b/*x*/", /* block */ "name": "a\\\"b"}', encoding="utf-8")
         self.assertEqual(sub.read_json(path), {"path": "https://example.com/a//b/*x*/", "name": 'a"b'})
 
+    def test_failed_batch_generation_preserves_every_client_and_report(self):
+        outputs, report = sub.render(self.args, self.settings)
+        sub.write_outputs(self.args, self.settings, outputs, report)
+        old_report = (self.args.settings.parent / "report.json").read_bytes()
+        real_write = sub.atomic_write
+
+        def disk_full(path, text, *args, **kwargs):
+            if path.name == "shadowrocket.txt":
+                raise OSError("simulated disk full")
+            # Preparing any replacement file must leave the old public batch visible.
+            self.assertEqual((self.args.output_dir / "v2rayn.txt").read_text(encoding="utf-8"), outputs["v2rayn.txt"])
+            return real_write(path, text, *args, **kwargs)
+
+        with patch.object(sub, "atomic_write", side_effect=disk_full), self.assertRaises(OSError):
+            sub.write_outputs(self.args, self.settings, {name: "NEW" for name in sub.FILES}, {"nodes": 999})
+        for name, text in outputs.items():
+            self.assertEqual((self.args.output_dir / name).read_text(encoding="utf-8"), text)
+        self.assertEqual((self.args.settings.parent / "report.json").read_bytes(), old_report)
+
+    def test_failed_public_switch_restores_old_batch_and_report(self):
+        outputs, report = sub.render(self.args, self.settings)
+        sub.write_outputs(self.args, self.settings, outputs, report)
+        old_report = (self.args.settings.parent / "report.json").read_bytes()
+        real_replace = os.replace
+        failed = False
+
+        def fail_once(source, target):
+            nonlocal failed
+            if Path(target) == self.args.output_dir and not failed:
+                failed = True
+                raise OSError("simulated publication failure")
+            return real_replace(source, target)
+
+        with patch.object(sub.os, "replace", side_effect=fail_once), self.assertRaises(OSError):
+            sub.write_outputs(self.args, self.settings, {name: "NEW" for name in sub.FILES}, {"nodes": 999})
+        for name, text in outputs.items():
+            self.assertEqual((self.args.output_dir / name).read_text(encoding="utf-8"), text)
+        self.assertEqual((self.args.settings.parent / "report.json").read_bytes(), old_report)
+
+    def test_report_write_failure_does_not_publish_any_new_client(self):
+        outputs, report = sub.render(self.args, self.settings)
+        sub.write_outputs(self.args, self.settings, outputs, report)
+        real_write = sub.atomic_write
+
+        def fail_report(path, text, *args, **kwargs):
+            if path.name == "report.json":
+                raise OSError("report disk full")
+            return real_write(path, text, *args, **kwargs)
+
+        with patch.object(sub, "atomic_write", side_effect=fail_report), self.assertRaises(OSError):
+            sub.write_outputs(self.args, self.settings, {name: "NEW" for name in sub.FILES}, {"nodes": 999})
+        self.assertEqual((self.args.output_dir / "v2rayn.txt").read_text(encoding="utf-8"), outputs["v2rayn.txt"])
+
+    def test_caddy_root_keeps_unicode_characters(self):
+        self.args.output_dir = self.args.output_dir.parent / "中文订阅"
+        site = sub.caddy_site(self.args, self.settings)
+        self.assertIn("中文订阅", site)
+        self.assertNotIn(r"\u4e2d", site)
+
     def test_corrupt_json_does_not_replace_previous_files(self):
         outputs, report = sub.render(self.args, self.settings)
         sub.write_outputs(self.args, self.settings, outputs, report)

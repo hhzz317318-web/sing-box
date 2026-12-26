@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -552,18 +553,105 @@ def prepare_output_directory(args, settings):
     return gid
 
 
-def write_outputs(args, settings, outputs, report):
+def discard_generation(path, parent):
+    """Remove only a directory created by this publisher, never a link target."""
+    if path is None or path.is_symlink() or not path.exists():
+        return
+    if path.parent.resolve() != parent.resolve() or not path.name.startswith((".sub-generation-", ".sub-previous-")):
+        raise SubscriptionError("拒绝清理非订阅生成目录")
+    shutil.rmtree(path)
+
+
+@contextlib.contextmanager
+def output_publication(args, settings, outputs, report):
+    """Stage a complete batch; Linux readers see a single atomic link switch."""
     gid = prepare_output_directory(args, settings)
-    for name, text in outputs.items():
-        atomic_write(args.output_dir / name, text, 0o640 if gid is not None else 0o600, gid)
-    atomic_write(args.settings.parent / "report.json", json_text(report))
+    parent = args.output_dir.parent
+    stage = Path(tempfile.mkdtemp(prefix=".sub-generation-", dir=parent))
+    previous_dir = None
+    previous_link = os.readlink(args.output_dir) if args.output_dir.is_symlink() else None
+    previous_target = args.output_dir.resolve() if previous_link is not None else None
+    link = None
+    switched = False
+    committed = False
+    report_changed = False
+    report_path = args.settings.parent / "report.json"
+    old_report = report_path.read_text(encoding="utf-8") if report_path.exists() else None
+    report_attributes = ((report_path.stat().st_mode & 0o777,
+                          report_path.stat().st_gid if os.name == "posix" else None)
+                         if old_report is not None else (0o600, None))
+    try:
+        os.chmod(stage, 0o750 if gid is not None else 0o700)
+        if gid is not None:
+            os.chown(stage, -1, gid)
+        for name, text in outputs.items():
+            if name not in FILES:
+                raise SubscriptionError("订阅输出文件名无效")
+            atomic_write(stage / name, text, 0o640 if gid is not None else 0o600, gid)
+        # Status commands use the same lock, so the report can be prepared before
+        # the public switch. Failure at either step restores the previous batch.
+        atomic_write(report_path, json_text(report))
+        report_changed = True
+        if os.name == "posix":
+            fd, temporary_link = tempfile.mkstemp(prefix=".sub-link-", dir=parent)
+            os.close(fd)
+            link = Path(temporary_link)
+            link.unlink()
+            os.symlink(stage.name, link, target_is_directory=True)
+        if previous_link is None:
+            # One-time migration of the old real directory (also used by Windows
+            # validation, where creating symlinks requires special privileges).
+            previous_dir = Path(tempfile.mkdtemp(prefix=".sub-previous-", dir=parent))
+            previous_dir.rmdir()
+            os.replace(args.output_dir, previous_dir)
+        os.replace(link if link is not None else stage, args.output_dir)
+        switched = True
+        yield
+        committed = True
+    finally:
+        if not committed:
+            if switched and previous_link is not None:
+                os.symlink(previous_link, link, target_is_directory=True)
+                os.replace(link, args.output_dir)
+            elif previous_dir is not None and previous_dir.exists():
+                if switched:
+                    if args.output_dir.is_symlink():
+                        args.output_dir.unlink()
+                    else:
+                        os.replace(args.output_dir, stage)
+                os.replace(previous_dir, args.output_dir)
+            if report_changed:
+                if old_report is None:
+                    report_path.unlink(missing_ok=True)
+                else:
+                    atomic_write(report_path, old_report, *report_attributes)
+        if link is not None:
+            link.unlink(missing_ok=True)
+        if committed:
+            try:
+                discard_generation(previous_dir, parent)
+                if previous_target is not None:
+                    # Never remove an operator-managed external link target.
+                    if previous_target.parent == parent.resolve() and previous_target.name.startswith(".sub-generation-"):
+                        discard_generation(previous_target, parent)
+            except OSError:
+                # Cleanup failure must not turn a committed publication into an
+                # apparent failure. The old directory remains private/unserved.
+                pass
+        if not committed or os.name != "posix":
+            discard_generation(stage, parent)
+
+
+def write_outputs(args, settings, outputs, report):
+    with output_publication(args, settings, outputs, report):
+        pass
 
 
 def caddy_site(args, settings):
     server = public_ip(settings["server"])
     token = settings["token"]
     paths = " ".join("/sub/" + token + "/" + name for name in FILES)
-    root = json.dumps(str(args.output_dir).replace("\\", "/"))
+    root = json.dumps(str(args.output_dir).replace("\\", "/"), ensure_ascii=False)
     return ("# Managed by sb sub; only exact token paths are served.\n" +
             "https://" + authority(server, settings["https_port"]) + " {\n" +
             "  tls {\n" +
@@ -662,30 +750,27 @@ def apply_settings(args, settings, restart=restart_caddy):
             if other != site and re.search(r"(?m)^\s*(?:https://)?" + site_name + r"\s*\{",
                                             other.read_text(encoding="utf-8")):
                 raise SubscriptionError("该 IP 的 HTTPS 入口已用于其他站点，请检查现有配置或使用其他 HTTPS 端口")
-    paths = [args.settings, site, caddyfile, args.settings.parent / "report.json"] + [args.output_dir / name for name in FILES]
+    paths = [args.settings, site, caddyfile]
     previous = {path: (path.read_text(encoding="utf-8") if path.exists() else None) for path in paths}
     attributes = {path: (path.stat().st_mode & 0o777, path.stat().st_gid if os.name == "posix" else None)
                   for path in paths if path.exists()}
     old_settings = read_json(args.settings) if args.settings.exists() else settings
     restarted = False
     try:
-        atomic_write(caddyfile, new_caddyfile, *attributes[caddyfile])
-        if settings["enabled"]:
-            write_outputs(args, settings, outputs, report)
-            gid = output_access(settings)
-            atomic_write(site, caddy_site(args, settings), 0o640 if gid is not None else 0o600, gid)
-        else:
-            site.unlink(missing_ok=True)
-        subprocess.run([str(args.caddy_binary), "validate", "--config", str(caddyfile), "--adapter", "caddyfile"],
-                       check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        restarted = True
-        restart(args)
-        if settings["enabled"]:
-            wait_for_https(settings, getattr(args, "certificate_timeout", 180))
-        atomic_write(args.settings, json_text(settings))
-        if not settings["enabled"]:
-            for name in FILES:
-                (args.output_dir / name).unlink(missing_ok=True)
+        with output_publication(args, settings, outputs, report):
+            atomic_write(caddyfile, new_caddyfile, *attributes[caddyfile])
+            if settings["enabled"]:
+                gid = output_access(settings)
+                atomic_write(site, caddy_site(args, settings), 0o640 if gid is not None else 0o600, gid)
+            else:
+                site.unlink(missing_ok=True)
+            subprocess.run([str(args.caddy_binary), "validate", "--config", str(caddyfile), "--adapter", "caddyfile"],
+                           check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            restarted = True
+            restart(args)
+            if settings["enabled"]:
+                wait_for_https(settings, getattr(args, "certificate_timeout", 180))
+            atomic_write(args.settings, json_text(settings))
     except (OSError, subprocess.SubprocessError, SubscriptionError, KeyboardInterrupt) as error:
         prepare_output_directory(args, old_settings)
         for path, text in previous.items():

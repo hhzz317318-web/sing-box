@@ -48,15 +48,28 @@ bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/
 Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
 回滚前先 `sb sub disable`，再把对应备份目录的内容复制回 `/etc/sing-box/sh/`。
 
+### 保持现有节点和订阅入口升级
+
+已经在使用公网 IP HTTPS 订阅时，以下命令只备份并升级管理脚本，保留节点配置、UUID、密码、端口、密钥、订阅令牌和 Caddy 路由。不会重建节点或重新申请订阅证书：
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script --no-subscription
+sb sub refresh
+```
+
+刷新会将现有订阅文件迁移为整批发布，原订阅 URL 保持不变。首次接入本 fork 或尚未成功开启 HTTPS 订阅时，仍使用前面的完整迁移命令。
+
+从 v1.24 起，`sb update core`、`sb update caddy` 先在临时目录验证新程序及现有配置，再替换程序并检查服务。启动失败会恢复旧程序并返回失败；现有节点配置不作修改。`sb update sh` 先验证脚本包校验值与 Bash 语法，保留本地附加文件，并显示旧版本备份路径。
+
 ## 使用 Release 安装包
 
 上传 `code.tar.gz` 与 `code.tar.gz.sha256` 到 VPS，校验后解压到独立目录：
 
 ```bash
 sha256sum -c code.tar.gz.sha256
-mkdir -p sing-box-v1.23
-tar -xzf code.tar.gz -C sing-box-v1.23
-cd sing-box-v1.23
+mkdir -p sing-box-v1.24
+tar -xzf code.tar.gz -C sing-box-v1.24
+cd sing-box-v1.24
 bash install.sh -l
 ```
 
@@ -147,7 +160,8 @@ Direct 转发不作为节点导出；相同连接配置去重，不同凭据保�
 只响应四个精确令牌路径，其他路径返回 404，不提供目录列表，响应使用 `Cache-Control: private, no-store`。
 服务端私钥、证书私钥和其他本机配置不会进入订阅。
 
-脚本操作结束后自动刷新，直接编辑配置后运行 `sb sub refresh`。
+节点或反向代理配置实际变化后自动刷新；查看状态、链接、版本和帮助不会刷新，取消修改也不会刷新。直接编辑配置后运行 `sb sub refresh`。
+订阅先在私有目录中生成完整的一批文件；Linux 使用原子目录链接切换，写入或切换失败时保留旧的一批文件及报告。旧版普通导出目录在首次刷新时迁移，无需重置订阅 URL。
 节点 JSON 损坏时保留旧订阅；兼容性报告可用 `sb sub status` 查看。
 刷新静态文件不重启 Caddy；setup、重置令牌和关闭订阅会重启 Caddy，可能短暂中断其现有连接。
 手工重建 Caddyfile 或运行 fix-caddyfile 后，请重新运行 setup，以恢复 IP 连接所需的默认 SNI 配置。

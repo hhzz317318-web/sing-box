@@ -174,7 +174,7 @@ def running_caddy(binary, directory, site, settings, environment):
 
 def verify(binaries, root):
     sing_box, mihomo, caddy = binaries
-    args, settings = fixture(root / "fixture")
+    args, settings = fixture(root / "中文订阅 fixture")
     outputs, report = sub.render(args, settings)
     sub.write_outputs(args, settings, outputs, report)
     environment = dict(os.environ, XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"))

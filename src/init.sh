@@ -134,6 +134,7 @@ fi
 
 load core.sh
 load subscription.sh
-trap subscription_auto_refresh EXIT
 [[ ${#args[@]} == 0 ]] && args=(main)
+subscription_watch_begin "${args[0]}"
+trap subscription_auto_refresh EXIT
 main "${args[@]}"
