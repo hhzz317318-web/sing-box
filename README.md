@@ -1,3 +1,13 @@
+# 一键升级（保留现有节点）
+
+适用于已经安装本 fork、正在正常使用公网 IP HTTPS 订阅的 VPS。在 **root 终端**执行：会备份并升级管理脚本、刷新订阅，保留现有节点配置、UUID、密码、端口、密钥及订阅地址。
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script --no-subscription && sb sub refresh
+```
+
+首次从原版 233boy 脚本迁移，或尚未成功开启 HTTPS 订阅时，请使用下方的完整迁移命令。
+
 # 一键安装（无需域名）
 
 在 VPS 的 **root 终端**执行下面命令。安装程序会自动识别公网 IP，生成四类客户端的 HTTPS 订阅链接，并由 Caddy 自动申请、续期 IP 证书。
@@ -22,7 +32,7 @@ sb sub urls
 
 订阅下载无需域名或 DNS 解析，链接以 `https://公网IP/` 开头。详细前提、端口及迁移说明见[本机订阅说明](docs/subscription.md)。
 
-旧版安装出现“订阅依赖检查失败”时，请使用上面的升级命令获取 v1.23 的 Python CA 加载修复；详见[依赖检查排查](docs/subscription.md#安装时报订阅依赖检查失败)。
+旧版安装出现“订阅依赖检查失败”时，请使用本节的 `--upgrade-script` 迁移命令（不添加 `--no-subscription`），重新执行依赖检查和 HTTPS 订阅配置；详见[依赖检查排查](docs/subscription.md#安装时报订阅依赖检查失败)。
 
 # 本仓库扩展
 
