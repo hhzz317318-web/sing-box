@@ -98,6 +98,28 @@ class HoppingTests(unittest.TestCase):
         self.assertTrue(state["applied"])
         self.assertNotIn("existing-secret", self.args.state_file.read_text())
 
+    def test_jsonc_node_is_recognized_without_rewriting_its_contents(self):
+        self.node.write_text('\ufeff{ // port\n "inbounds": [/* a node */ {"type": "hysteria2",'
+                             '"listen_port": 30251, "users": [{"password":"a\\"//b/*c*/"}]}]}',
+                             encoding="utf-8")
+        before = self.node.read_bytes()
+        state = self.setup()
+        self.assertEqual(state["nodes"][self.node.name + ":0"]["port"], 30251)
+        self.assertEqual(self.node.read_bytes(), before)
+
+    def test_sync_repair_failure_restores_saved_rules_and_allocation(self):
+        state = self.setup()
+        original = self.before.read_bytes()
+        backend = FakeBackend(fail_verify=True, fail_reload=True)
+        with self.assertRaises(hop.HoppingError):
+            hop.configure(self.args, "sync", backend)
+        self.assertEqual(backend.reloads, 2)
+        self.assertEqual(backend.applied_rules, [hop.nat_rules(state)])
+        self.assertEqual(backend.verifications[-1], hop.nat_rules(state))
+        self.assertEqual(self.before.read_bytes(), original)
+        self.assertEqual(hop.read_state(self.args.state_file), state)
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+
     def test_repeated_setup_and_sync_reuse_saved_allocations(self):
         backend = FakeBackend()
         first = self.setup(backend)

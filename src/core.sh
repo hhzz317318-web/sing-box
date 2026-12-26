@@ -108,8 +108,8 @@ if ! type -P shuf &>/dev/null; then
     }
 fi
 
-is_random_ss_method=${ss_method_list[$(shuf -i 4-6 -n1)]} # random only use ss2022
-is_random_servername=${servername_list[$(shuf -i 0-${#servername_list[@]} -n1) - 1]}
+is_random_ss_method=${ss_method_list[$(shuf -i 4-6 -n 1)]} # random only use ss2022
+is_random_servername=${servername_list[$(shuf -i 0-${#servername_list[@]} -n 1) - 1]}
 
 msg() {
     echo -e "$@"
@@ -141,14 +141,21 @@ get_ip() {
 }
 
 get_port() {
-    is_count=0
+    local is_count=0 reservations is_used_port=$is_used_port is_cant_test_port
+    if declare -F hy2_hopping_run >/dev/null; then
+        reservations=$(hy2_hopping_run reserved) || {
+            err "Hy2 跳跃状态无效，请先运行 sb hy2-hop status 检查。"
+            return 1
+        }
+    fi
     while :; do
         ((is_count++))
         if [[ $is_count -ge 233 ]]; then
             err "自动获取可用端口失败次数达到 233 次, 请检查端口占用情况."
         fi
         tmp_port=$(shuf -i 445-65535 -n 1)
-        [[ ! $(is_test port_used $tmp_port) && $tmp_port != $port ]] && break
+        [[ $tmp_port == "$port" ]] && continue
+        is_port_used "$tmp_port" "$reservations" >/dev/null || break
     done
 }
 
@@ -199,23 +206,25 @@ is_test() {
 }
 
 is_port_used() {
-    if declare -F hy2_port_reserved >/dev/null && hy2_port_reserved "$1"; then
+    if declare -F hy2_port_reserved >/dev/null && hy2_port_reserved "$@"; then
         echo "$1"
         return
     fi
-    if [[ $(type -P netstat) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
+    if [[ ! $is_used_port ]]; then
+        local tool
+        if type -P netstat >/dev/null; then
+            tool=netstat
+        elif type -P ss >/dev/null; then
+            tool=ss
+        else
+            is_cant_test_port=1
+            msg "$is_warn 无法检测端口是否可用."
+            msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+            return
+        fi
+        is_used_port=$("$tool" -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p')
     fi
-    if [[ $(type -P ss) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(ss -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
-    fi
-    is_cant_test_port=1
-    msg "$is_warn 无法检测端口是否可用."
-    msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+    [[ " ${is_used_port//$'\n'/ } " == *" $1 "* ]] && echo "$1"
 }
 
 # ask input a string or pick a option for list.
@@ -233,7 +242,7 @@ ask() {
         [[ $is_no_auto_tls ]] && {
             unset is_tmp_list
             for v in ${protocol_list[@]}; do
-                [[ $(grep -i "\-tls$" <<<$v) ]] && is_tmp_list=(${is_tmp_list[@]} $v)
+                [[ ${v,,} == *-tls ]] && is_tmp_list+=("$v")
             done
         }
         is_opt_msg="\n请选择协议:\n"
@@ -281,7 +290,7 @@ ask() {
             msg "\n${is_get}2${is_str}3${is_msg}3b${is_tmp}o${is_opt}y\n" && exit
         }
         if [[ ! $is_tmp_list ]]; then
-            [[ $(grep port <<<$is_ask_set) ]] && {
+            [[ $is_ask_set == *port* ]] && {
                 [[ ! $(is_test port "$REPLY") ]] && {
                     msg "$is_err 请输入正确的端口, 可选(1-65535)"
                     continue
@@ -291,18 +300,18 @@ ask() {
                     continue
                 fi
             }
-            [[ $(grep path <<<$is_ask_set) && ! $(is_test path "$REPLY") ]] && {
+            [[ $is_ask_set == *path* && ! $(is_test path "$REPLY") ]] && {
                 [[ ! $tmp_uuid ]] && get_uuid
                 msg "$is_err 请输入正确的路径, 例如: /$tmp_uuid"
                 continue
             }
-            [[ $(grep uuid <<<$is_ask_set) && ! $(is_test uuid "$REPLY") ]] && {
+            [[ $is_ask_set == *uuid* && ! $(is_test uuid "$REPLY") ]] && {
                 [[ ! $tmp_uuid ]] && get_uuid
                 msg "$is_err 请输入正确的 UUID, 例如: $tmp_uuid"
                 continue
             }
-            [[ $(grep ^y$ <<<$is_ask_set) ]] && {
-                [[ $(grep -i ^y$ <<<"$REPLY") ]] && break
+            [[ $is_ask_set == y ]] && {
+                [[ $REPLY == [yY] ]] && break
                 msg "请输入 (y)"
                 continue
             }
@@ -924,7 +933,7 @@ add() {
             ;;
         reality)
             net_type=
-            [[ ! $(grep -i reality <<<$is_new_protocol) ]] && is_reality=
+            [[ ${is_new_protocol,,} != *reality* ]] && is_reality=
             ;;
         ss)
             [[ $(is_test uuid $ss_password) ]] && uuid=$ss_password
@@ -1063,7 +1072,7 @@ add() {
     fi
 
     # Shadowsocks 2022
-    if [[ $(grep 2022 <<<$ss_method) ]]; then
+    if [[ $ss_method == *2022* ]]; then
         # test ss2022 password
         [[ $ss_password ]] && {
             is_test_json=1
@@ -1105,7 +1114,7 @@ get() {
         [[ ! $is_addr ]] && {
             get_ip
             is_addr=$ip
-            [[ $(grep ":" <<<$ip) ]] && is_addr="[$ip]"
+            [[ $ip == *:* ]] && is_addr="[$ip]"
         }
         ;;
     new)
@@ -1221,7 +1230,7 @@ get() {
             [[ ! $ss_method ]] && ss_method=$is_random_ss_method
             [[ ! $ss_password ]] && {
                 ss_password=$uuid
-                [[ $(grep 2022 <<<$ss_method) ]] && ss_password=$(get ss2022)
+                [[ $ss_method == *2022* ]] && ss_password=$(get ss2022)
             }
             json_str="method:\"$ss_method\",password:\"$ss_password\""
             ;;
@@ -1315,7 +1324,7 @@ get() {
         fi
         ;;
     ssss | ss2022)
-        if [[ $(grep 128 <<<$ss_method) ]]; then
+        if [[ $ss_method == *128* ]]; then
             $is_core_bin generate rand 16 --base64
         else
             $is_core_bin generate rand 32 --base64
@@ -1326,7 +1335,7 @@ get() {
         # [[ $(grep ":" <<<$ip) ]] && is_ip_type="-6"
         # is_host_dns=$(ping $host $is_ip_type -c 1 -W 2 | head -1)
         is_dns_type="a"
-        [[ $(grep ":" <<<$ip) ]] && is_dns_type="aaaa"
+        [[ $ip == *:* ]] && is_dns_type="aaaa"
         is_host_dns=$(_wget -qO- --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$host&type=$is_dns_type")
         ;;
     install-caddy)

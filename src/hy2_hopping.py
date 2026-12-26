@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+from config_json import parse_jsonc
+
 
 BEGIN = "# BEGIN sing-box Hy2 hopping"
 END = "# END sing-box Hy2 hopping"
@@ -66,10 +68,7 @@ def scan_nodes(conf_dir):
         if path.is_symlink() or path.stat().st_size > 1024 * 1024:
             raise HoppingError("节点配置不可读取：" + path.name)
         try:
-            text = path.read_text(encoding="utf-8-sig")
-            text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/',
-                          lambda m: m[1] if m[1] is not None else " ", text)
-            document = json.loads(text)
+            document = parse_jsonc(path.read_text(encoding="utf-8-sig"))
             for index, inbound in enumerate(document.get("inbounds", [])):
                 if "listen_port" in inbound:
                     occupied.add(port(inbound["listen_port"]))
@@ -250,13 +249,15 @@ class UfwBackend:
         return (words[:2] == ["-A", "PREROUTING"] and "--comment" in words and
                 re.fullmatch(r"sb-hy2-[0-9a-f]{12}", words[words.index("--comment") + 1]) is not None)
 
+    def owned_rules(self):
+        actual = self.run(["iptables", "-t", "nat", "-S", "PREROUTING"]).stdout
+        return [line for line in actual.splitlines() if self.owns(shlex.split(line))]
+
     def apply_owned(self, rules):
         # UFW normally restores with --noflush: deleted or repeated before.rules
         # entries can linger in builtin NAT chains. Reconcile only our marked
         # rules, in one NAT transaction; never flush a chain or touch filtering.
-        actual = self.run(["iptables", "-t", "nat", "-S", "PREROUTING"]).stdout
-        changes = [line.replace("-A ", "-D ", 1) for line in actual.splitlines()
-                   if self.owns(shlex.split(line))]
+        changes = [line.replace("-A ", "-D ", 1) for line in self.owned_rules()]
         changes.extend(rules)
         if changes:
             self.run(["iptables-restore", "--noflush"], "*nat\n" + "\n".join(changes) + "\nCOMMIT\n")
@@ -264,14 +265,23 @@ class UfwBackend:
     def verify(self, rules):
         for rule in rules:
             self.run(["iptables", "-t", "nat", "-C"] + shlex.split(rule)[1:])
-        actual = self.run(["iptables", "-t", "nat", "-S", "PREROUTING"]).stdout
-        owned = 0
-        for line in actual.splitlines():
-            words = shlex.split(line)
-            if self.owns(words):
-                owned += 1
-        if owned != len(rules):
+        if len(self.owned_rules()) != len(rules):
             raise HoppingError("运行中的 Hy2 NAT 规则数量与保存的分配不一致")
+
+
+def runtime_matches(backend, rules):
+    try:
+        backend.verify(rules)
+        return True
+    except (OSError, subprocess.SubprocessError, HoppingError):
+        return False
+
+
+def apply_runtime(backend, rules, *, reload_ufw):
+    if reload_ufw:
+        backend.reload()
+    backend.apply_owned(rules)
+    backend.verify(rules)
 
 
 def configure(args, action, backend=None, occupied=None):
@@ -313,13 +323,13 @@ def configure(args, action, backend=None, occupied=None):
             if any(item["start"] <= end and start <= item["end"] for start, end in reserved):
                 raise HoppingError("已有跳跃范围与其他 UDP NAT 规则冲突；未修改规则")
         active = original is not None and backend.active()
-        desired = update_nat(original, nat_rules(state)) if original is not None else None
+        rules = nat_rules(state)
+        desired = update_nat(original, rules) if original is not None else None
         state["applied"] = bool(active)
         serialized = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
         old_text = args.state_file.read_text(encoding="utf-8") if args.state_file.exists() else None
         changed_rules = original is not None and desired != original
         wrote_rules = False
-        reloaded = False
         changed_runtime = False
         try:
             if changed_rules:
@@ -329,38 +339,24 @@ def configure(args, action, backend=None, occupied=None):
                     raise HoppingError("before.rules 已被其他操作修改，请重试")
                 atomic_write(before, desired)
                 wrote_rules = True
-            if active and (changed_rules or not old.get("applied") or action == "setup"):
-                reloaded = True
-                backend.reload()
-                backend.apply_owned(nat_rules(state))
-                backend.verify(nat_rules(state))
-            elif active:
-                # Detect an externally flushed runtime rule even when the
-                # persisted allocation and before.rules did not change.
-                try:
-                    backend.verify(nat_rules(state))
-                except (OSError, subprocess.SubprocessError, HoppingError):
-                    reloaded = True
-                    backend.reload()
-                    backend.apply_owned(nat_rules(state))
-                    backend.verify(nat_rules(state))
-            elif old.get("applied") or action == "disable":
+            if active:
+                # Even unchanged files can have missing or duplicate live rules.
+                changed_runtime = (changed_rules or not old["applied"] or action == "setup"
+                                   or not runtime_matches(backend, rules))
+            else:
                 # Disabling UFW does not necessarily clear builtin NAT chains.
-                changed_runtime = True
-                backend.apply_owned([])
-                backend.verify([])
+                changed_runtime = old["applied"] or action == "disable"
+            if changed_runtime:
+                apply_runtime(backend, rules if active else [], reload_ufw=active)
             if serialized != old_text:
                 atomic_write(args.state_file, serialized, private=True)
         except (OSError, subprocess.SubprocessError, HoppingError, KeyboardInterrupt) as error:
             if wrote_rules:
                 atomic_write(before, original)
-            if reloaded or changed_runtime:
+            if changed_runtime:
                 try:
-                    if reloaded:
-                        backend.reload()
-                    previous_rules = nat_rules(old) if reloaded or old.get("applied") else []
-                    backend.apply_owned(previous_rules)
-                    backend.verify(previous_rules)
+                    previous_rules = nat_rules(old) if active or old["applied"] else []
+                    apply_runtime(backend, previous_rules, reload_ufw=active)
                 except (OSError, subprocess.SubprocessError, HoppingError):
                     restored = copy.deepcopy(old)
                     restored["applied"] = False
@@ -401,9 +397,18 @@ def main():
         if args.action in ("reserved", "uri", "status"):
             state = read_state(args.state_file)
             if args.action == "reserved":
-                value = int(args.node)
                 _, occupied = scan_nodes(args.conf_dir)
-                return 0 if value in occupied or any(n["start"] <= value <= n["end"] for n in state["nodes"].values()) else 1
+                ranges = [(n["start"], n["end"]) for n in state["nodes"].values()]
+                if args.node is None:
+                    # One snapshot per random selection. Keep ranges compact,
+                    # including disabled allocations reserved for later reuse.
+                    for value in sorted(occupied):
+                        print(value, value)
+                    for start, end in ranges:
+                        print(start, end)
+                    return 0
+                value = int(args.node)
+                return 0 if value in occupied or any(a <= value <= b for a, b in ranges) else 1
             if args.action == "uri":
                 for item in state["nodes"].values():
                     if item["file"] == args.node and item["index"] == 0:

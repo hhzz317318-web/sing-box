@@ -29,6 +29,7 @@ source "$is_sh_dir/src/core.sh"
 source "$is_sh_dir/src/hy2_hopping.sh"
 source "$is_sh_dir/src/subscription.sh"
 hy2_hopping_run() {
+    echo "$1" >>"$is_core_dir/python-calls"
     "$test_python" "$is_sh_dir/src/hy2_hopping.py" --conf-dir "$is_conf_dir" \\
         --state-file "$is_hy2_hopping_state" --before-file "$is_core_dir/before.rules" "$@"
 }
@@ -103,18 +104,72 @@ echo "$is_url"
         result, _ = self.run_shell('''
 mkdir -p "${is_hy2_hopping_state%/*}"
 echo '{"version":1,"applied":false,"nodes":{"existing.json:0":{"file":"existing.json","index":0,"port":30251,"start":42000,"end":44999,"enabled":true}}}' >"$is_hy2_hopping_state"
-printf '30251\n42001\n45001\n' >"$is_core_dir/candidates"
+printf '30251\n42000\n42001\n44999\n45000\n45001\n45002\n45002\n45003\n' >"$is_core_dir/candidates"
 shuf() {
     head -1 "$is_core_dir/candidates"
     tail -n +2 "$is_core_dir/candidates" >"$is_core_dir/rest"
     mv "$is_core_dir/rest" "$is_core_dir/candidates"
 }
-is_used_port=9999
-get_port
+is_used_port=$'45000\\n14500'
+port=45001
+get_port || exit 2
 echo "LISTEN $tmp_port"
+echo '{"inbounds":[{"type":"trojan","listen_port":45002}]}' >"$is_conf_dir/new.json"
+get_port || exit 3
+echo "LISTEN $tmp_port"
+cat "$is_core_dir/python-calls"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("LISTEN 45001", result.stdout)
+        self.assertEqual(result.stdout.splitlines(), ["LISTEN 45002", "LISTEN 45003", "reserved", "reserved"])
+
+    def test_selection_stops_on_invalid_state_before_attempting_a_port(self):
+        result, files = self.run_shell('''
+mkdir -p "${is_hy2_hopping_state%/*}"
+echo '{invalid' >"$is_hy2_hopping_state"
+err() { echo "$*" >&2; exit 1; }
+shuf() { echo UNEXPECTED >&2; echo 45000; }
+get_port
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("UNEXPECTED", result.stderr)
+        self.assertIn("hy2-hop status", result.stderr)
+        self.assertEqual(set(files), {"existing.json"})
+
+    def test_manual_checks_and_empty_selection_use_exact_live_ports(self):
+        result, _ = self.run_shell('''
+is_used_port=$'1445\\n44450'
+[[ $(is_test port_used 30251) == ok && $(is_test port_used 1445) == ok ]] || exit 2
+[[ ! $(is_test port_used 445) ]] || exit 3
+mkdir "$is_core_dir/empty"
+is_conf_dir=$is_core_dir/empty
+shuf() { echo 445; }
+get_port
+echo "$tmp_port"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "445")
+
+    def test_builtin_checks_preserve_addresses_prompts_and_key_lengths(self):
+        result, _ = self.run_shell('''
+get_ip() { :; }
+_wget() { echo local; }
+for ip in 93.184.216.34 2606:4700::1111; do
+    get addr
+    get ping
+    echo "$is_addr $is_dns_type"
+done
+is_core_bin=echo
+for ss_method in 2022-blake3-aes-128-gcm 2022-blake3-aes-256-gcm; do
+    get ss2022
+done
+ask string y confirm <<< $'no\\nY'
+echo "accepted $REPLY"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("93.184.216.34 a\n[2606:4700::1111] aaaa", result.stdout)
+        self.assertIn("generate rand 16 --base64\ngenerate rand 32 --base64", result.stdout)
+        self.assertIn("请输入 (y)", result.stdout)
+        self.assertIn("accepted Y", result.stdout)
 
     def test_node_mutation_syncs_nat_before_refreshing_subscription(self):
         result, _ = self.run_shell('''

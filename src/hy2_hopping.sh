@@ -22,6 +22,13 @@ hy2_hopping_sync_existing() {
 }
 
 hy2_port_reserved() {
+    if (( $# == 2 )); then
+        local start end
+        while read -r start end; do
+            [[ $start ]] && (( $1 >= start && $1 <= end )) && return 0
+        done <<< "$2"
+        return 1
+    fi
     hy2_hopping_run reserved "$1" >/dev/null 2>&1
     local result=$?
     if [[ $result -gt 1 ]]; then

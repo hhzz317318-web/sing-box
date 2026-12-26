@@ -25,6 +25,7 @@ import time
 from urllib.parse import quote, urlencode
 
 import hy2_hopping
+from config_json import parse_jsonc
 
 
 FILES = ("v2rayn.txt", "shadowrocket.txt", "mihomo.yaml", "sing-box.json")
@@ -90,12 +91,9 @@ def json_text(value):
 
 
 def read_json(path):
-    # Preserve // and /* inside quoted strings, including WS paths and URLs.
     text = path.read_text(encoding="utf-8-sig")
-    text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/',
-                  lambda match: match[1] if match[1] is not None else " ", text)
     try:
-        value = json.loads(text)
+        value = parse_jsonc(text)
     except (ValueError, TypeError):
         raise SubscriptionError("JSON 格式无效") from None
     if not isinstance(value, dict):
@@ -285,8 +283,20 @@ def client_tls(args, config_path, document, inbound, mapped_host):
     return tls
 
 
+def local_certificate_fingerprint(path):
+    if not path.is_file():
+        return ""
+    try:
+        der = ssl.PEM_cert_to_DER_cert(path.read_text(encoding="ascii"))
+        return hashlib.sha256(der).hexdigest()
+    except (ValueError, UnicodeError):
+        raise SubscriptionError("本机自签名证书格式无效") from None
+
+
 def node_outbounds(args, settings):
     nodes, skipped, seen = [], [], set()
+    # All direct self-signed inbounds share one certificate per export.
+    fingerprint = None
     try:
         hop_state = hy2_hopping.read_state(args.conf_dir.parent / "hy2-hopping" / "state.json")
     except hy2_hopping.HoppingError as error:
@@ -363,13 +373,10 @@ def node_outbounds(args, settings):
                     if tls:
                         node["tls"] = copy.deepcopy(tls)
                         if tls.get("insecure"):
-                            certificate = args.conf_dir.parent / "bin" / "tls.cer"
-                            if certificate.is_file():
-                                try:
-                                    der = ssl.PEM_cert_to_DER_cert(certificate.read_text(encoding="ascii"))
-                                    node["_certificate_sha256"] = hashlib.sha256(der).hexdigest()
-                                except (ValueError, UnicodeError):
-                                    raise SubscriptionError("本机自签名证书格式无效") from None
+                            if fingerprint is None:
+                                fingerprint = local_certificate_fingerprint(args.conf_dir.parent / "bin" / "tls.cer")
+                            if fingerprint:
+                                node["_certificate_sha256"] = fingerprint
                     if transport:
                         # Whitelist client transport fields, not the full inbound.
                         node["transport"] = {key: copy.deepcopy(transport[key]) for key in

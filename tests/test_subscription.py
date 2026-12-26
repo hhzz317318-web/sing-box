@@ -81,6 +81,31 @@ class SubscriptionTests(unittest.TestCase):
         trojan = next(n for n in json.loads(outputs["mihomo.yaml"])["proxies"] if n["type"] == "trojan")
         self.assertEqual(trojan["fingerprint"], expected)
 
+    def test_shared_fingerprint_is_read_once_per_refresh_and_tracks_rotation(self):
+        certificate = self.args.conf_dir.parent / "bin" / "tls.cer"
+        certificate.parent.mkdir()
+        path = self.args.conf_dir / "Hysteria2.json"
+        document = sub.read_json(path)
+        document["inbounds"][0]["users"].append({"password": "another-user"})
+        path.write_text(json.dumps(document), encoding="utf-8")
+        original_read = Path.read_text
+        reads = []
+
+        def count_reads(file, *args, **kwargs):
+            if file == certificate:
+                reads.append(file)
+            return original_read(file, *args, **kwargs)
+
+        with patch.object(Path, "read_text", count_reads):
+            for count, raw in enumerate((b"first", b"rotated"), 1):
+                certificate.write_text(ssl.DER_cert_to_PEM_cert(raw), encoding="ascii")
+                outputs, _ = sub.render(self.args, self.settings)
+                self.assertEqual(len(reads), count)
+                expected = hashlib.sha256(raw).hexdigest()
+                proxies = json.loads(outputs["mihomo.yaml"])["proxies"]
+                shared = [p for p in proxies if p["type"] in ("hysteria2", "trojan") and p.get("skip-cert-verify")]
+                self.assertEqual([p["fingerprint"] for p in shared], [expected] * 3)
+
     def test_caddy_uses_public_port_and_trusted_tls(self):
         outputs, _ = sub.render(self.args, self.settings)
         nodes = json.loads(outputs["sing-box.json"])["outbounds"]
