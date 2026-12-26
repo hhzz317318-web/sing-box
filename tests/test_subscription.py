@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from fixtures import fixture, PASSWORD, PRIVATE_SENTINEL, PUBLIC_KEY, PUBLIC_IP
 
 spec = importlib.util.spec_from_file_location("subscription", Path(__file__).parents[1] / "src" / "subscription.py")
@@ -167,6 +168,37 @@ class SubscriptionTests(unittest.TestCase):
         site = sub.caddy_site(self.args, self.settings)
         self.assertIn("中文订阅", site)
         self.assertNotIn(r"\u4e2d", site)
+
+    def test_hy2_hopping_exports_all_client_formats_without_changing_listener(self):
+        node_path = self.args.conf_dir / "Hysteria2.json"
+        original = node_path.read_bytes()
+        listen = json.loads(original)["inbounds"][0]["listen_port"]
+        state_path = self.args.conf_dir.parent / "hy2-hopping/state.json"
+        state_path.parent.mkdir()
+        state = {"version": 1, "applied": True, "nodes": {"Hysteria2.json:0": {
+            "file": "Hysteria2.json", "index": 0, "port": listen,
+            "start": 42000, "end": 44999, "enabled": True}}}
+        state_path.write_text(json.dumps(state))
+        outputs, _ = sub.render(self.args, self.settings)
+        node = next(n for n in json.loads(outputs["sing-box.json"])["outbounds"] if n["type"] == "hysteria2")
+        self.assertEqual(node["server_port"], listen)
+        self.assertEqual(node["server_ports"], ["42000:44999"])
+        self.assertEqual(node["hop_interval"], "30s")
+        proxy = next(n for n in json.loads(outputs["mihomo.yaml"])["proxies"] if n["type"] == "hysteria2")
+        self.assertEqual(proxy["ports"], "42000-44999")
+        self.assertEqual(proxy["hop-interval"], 30)
+        for name in ("v2rayn.txt", "shadowrocket.txt"):
+            link = next(x for x in base64.b64decode(outputs[name]).decode().splitlines() if x.startswith("hysteria2://"))
+            self.assertEqual(urlsplit(link).port, listen)
+            self.assertEqual(parse_qs(urlsplit(link).query)["mport"], ["42000-44999"])
+        self.assertEqual(node_path.read_bytes(), original)
+        self.assertNotIn("_hy2_hop", outputs["sing-box.json"])
+
+        state["applied"] = False
+        state_path.write_text(json.dumps(state))
+        pending, _ = sub.render(self.args, self.settings)
+        self.assertNotIn("server_ports", pending["sing-box.json"])
+        self.assertNotIn("mport=", base64.b64decode(pending["v2rayn.txt"]).decode())
 
     def test_corrupt_json_does_not_replace_previous_files(self):
         outputs, report = sub.render(self.args, self.settings)

@@ -1,0 +1,299 @@
+"""Hy2 range persistence and NAT-only UFW transactions; never touches host rules."""
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
+import hy2_hopping as hop
+
+
+FILTER = "*filter\n:ufw-before-input - [0:0]\n-A ufw-before-input -i lo -j ACCEPT\nCOMMIT\n"
+USER_RULES = "*filter\n:ufw-user-input - [0:0]\n" + "".join(
+    "-A ufw-user-input -p udp --dport " + str(p) + " -j ACCEPT\n"
+    for p in (22, 80, 443, 30251, 33333, 44444, 55555, 60001, 60002, 60003)) + "COMMIT\n"
+
+
+class FakeBackend:
+    def __init__(self, active=True, fail_validate=False, fail_reload=False, fail_verify=False):
+        self.enabled = active
+        self.fail_validate = fail_validate
+        self.fail_reload = fail_reload
+        self.fail_verify = fail_verify
+        self.reloads = 0
+        self.validations = []
+        self.verifications = []
+        self.applied_rules = []
+
+    def active(self):
+        return self.enabled
+
+    def validate(self, text):
+        self.validations.append(text)
+        if self.fail_validate:
+            raise subprocess.CalledProcessError(1, "iptables-restore --test")
+
+    def reload(self):
+        self.reloads += 1
+        if self.fail_reload and self.reloads == 1:
+            raise subprocess.CalledProcessError(1, "ufw reload")
+
+    def verify(self, rules):
+        self.verifications.append(rules)
+        if self.fail_verify and len(self.verifications) == 1:
+            raise hop.HoppingError("simulated absent NAT rule")
+
+    def apply_owned(self, rules):
+        self.applied_rules.append(rules)
+
+
+class HoppingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="hy2-unit-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.conf = self.root / "conf"
+        self.conf.mkdir()
+        self.before = self.root / "ufw/before.rules"
+        self.before.parent.mkdir()
+        self.before.write_text(FILTER, encoding="utf-8")
+        self.users = self.before.parent / "user.rules"
+        self.users.write_text(USER_RULES, encoding="utf-8")
+        self.args = SimpleNamespace(conf_dir=self.conf, state_file=self.root / "hy2-hopping/state.json",
+                                    before_file=self.before, node=None, size=3000)
+        self.node = self.save_node("Hy2-30251.json", 30251)
+        self.original_node = self.node.read_bytes()
+
+    def tearDown(self):
+        self.assertEqual(self.users.read_text(encoding="utf-8"), USER_RULES)
+        text = self.before.read_text(encoding="utf-8")
+        self.assertEqual(text[text.index("*filter"):], FILTER)
+
+    def save_node(self, name, target):
+        path = self.conf / name
+        path.write_text(json.dumps({"inbounds": [{"type": "hysteria2", "listen": "::", "listen_port": target,
+                         "users": [{"password": "existing-secret"}], "tls": {"key_path": "/keep/private.key"}}]}))
+        return path
+
+    def setup(self, backend=None):
+        return hop.configure(self.args, "setup", backend or FakeBackend(), occupied=set())
+
+    def test_allocates_exactly_3000_ports_and_preserves_existing_node(self):
+        backend = FakeBackend()
+        state = self.setup(backend)
+        item = next(iter(state["nodes"].values()))
+        self.assertEqual(item["end"] - item["start"] + 1, 3000)
+        self.assertFalse(item["start"] <= 30251 <= item["end"])
+        self.assertEqual(item["port"], 30251)
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+        self.assertEqual(self.before.read_text().count("-A PREROUTING"), 1)
+        self.assertIn("--to-ports 30251", self.before.read_text())
+        self.assertEqual(backend.reloads, 1)
+        self.assertTrue(state["applied"])
+        self.assertNotIn("existing-secret", self.args.state_file.read_text())
+
+    def test_repeated_setup_and_sync_reuse_saved_allocations(self):
+        backend = FakeBackend()
+        first = self.setup(backend)
+        original_rules = self.before.read_bytes()
+        self.args.size = 1000
+        self.assertEqual(self.setup(backend), first)
+        reloads = backend.reloads
+        self.assertEqual(hop.configure(self.args, "sync", backend, occupied=set()), first)
+        self.assertEqual(backend.reloads, reloads)
+        self.assertEqual(self.before.read_bytes(), original_rules)
+
+    def test_multiple_nodes_have_distinct_nonoverlapping_ranges(self):
+        first = self.setup()
+        self.save_node("Hy2-2000.json", 2000)
+        state = self.setup()
+        old = first["nodes"][self.node.name + ":0"]
+        new = state["nodes"]["Hy2-2000.json:0"]
+        self.assertEqual(state["nodes"][self.node.name + ":0"], old)
+        self.assertTrue(new["end"] < old["start"] or old["end"] < new["start"])
+        self.assertEqual(self.before.read_text().count("-A PREROUTING"), 2)
+
+    def test_allocator_excludes_listening_ports_and_other_nat_ranges(self):
+        blocked = [(10000, 15000), (20000, 24000), (45000, 65535), (30251, 30251)]
+        for select in (lambda n: 0, lambda n: n - 1):
+            start, end = hop.allocate_range(3000, blocked, select)
+            self.assertEqual(end - start + 1, 3000)
+            self.assertTrue(all(end < a or b < start for a, b in blocked))
+        with self.assertRaises(hop.HoppingError):
+            hop.allocate_range(3000, [(1, 65535)])
+
+    def test_existing_nat_rules_are_preserved_and_excluded(self):
+        original = "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp --dport 10000:40000 -j REDIRECT --to-ports 9000\nCOMMIT\n" + FILTER
+        self.before.write_text(original)
+        state = self.setup()
+        item = next(iter(state["nodes"].values()))
+        self.assertGreater(item["start"], 40000)
+        self.assertEqual(hop.update_nat(self.before.read_text(), []), original)
+
+    def test_operator_rule_added_to_managed_table_is_never_removed(self):
+        self.setup()
+        custom = "-A PREROUTING -p udp --dport 9999 -j REDIRECT --to-ports 9000\n"
+        text = self.before.read_text().replace("COMMIT\n", custom + "COMMIT\n", 1)
+        self.before.write_text(text)
+        hop.configure(self.args, "disable", FakeBackend(), occupied=set())
+        self.assertEqual(self.before.read_text(), "*nat\n:PREROUTING ACCEPT [0:0]\n" + custom + "COMMIT\n" + FILTER)
+
+    def test_lost_runtime_rule_is_reloaded_by_sync_without_new_allocation(self):
+        original = self.setup()
+        backend = FakeBackend(fail_verify=True)
+        self.assertEqual(hop.configure(self.args, "sync", backend, occupied=set()), original)
+        self.assertEqual(backend.reloads, 1)
+
+    def test_rollback_verification_failure_marks_allocation_unapplied(self):
+        self.setup()
+        backend = FakeBackend()
+        backend.verify = lambda rules: (_ for _ in ()).throw(hop.HoppingError("missing rule"))
+        with self.assertRaises(hop.HoppingError):
+            hop.configure(self.args, "disable", backend, occupied=set())
+        self.assertFalse(hop.read_state(self.args.state_file)["applied"])
+        self.assertIn("--to-ports 30251", self.before.read_text())
+
+    def test_inactive_ufw_saves_pending_allocation_without_exporting_hopping(self):
+        backend = FakeBackend(active=False)
+        state = self.setup(backend)
+        self.assertFalse(state["applied"])
+        self.assertEqual(backend.reloads, 0)
+        self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, "93.184.216.34"))
+        backend.enabled = True
+        active = self.setup(backend)
+        self.assertEqual(active["nodes"], state["nodes"])
+        self.assertTrue(active["applied"])
+
+    def test_disabling_inactive_ufw_removes_persisted_nat(self):
+        backend = FakeBackend(active=False)
+        self.setup(backend)
+        state = hop.configure(self.args, "disable", backend, occupied=set())
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertFalse(next(iter(state["nodes"].values()))["enabled"])
+
+    def test_disabling_after_ufw_is_stopped_clears_only_owned_runtime_nat(self):
+        backend = FakeBackend()
+        self.setup(backend)
+        backend.enabled = False
+        reloads = backend.reloads
+        state = hop.configure(self.args, "disable", backend, occupied=set())
+        self.assertFalse(state["applied"])
+        self.assertEqual(backend.applied_rules[-1], [])
+        self.assertEqual(backend.verifications[-1], [])
+        self.assertEqual(backend.reloads, reloads)
+
+    def test_noflush_transaction_removes_only_marked_rules(self):
+        backend = hop.UfwBackend()
+        desired = "-A PREROUTING -p udp --dport 42000:44999 -m comment --comment sb-hy2-0123456789ab -j REDIRECT --to-ports 30251"
+        custom = "-A PREROUTING -p udp --dport 9000 -j REDIRECT --to-ports 9001"
+        with patch.object(backend, "run", return_value=SimpleNamespace(stdout=desired + "\n" + desired + "\n" + custom)) as run:
+            backend.apply_owned([desired])
+        command, transaction = run.call_args.args
+        self.assertEqual(command, ["iptables-restore", "--noflush"])
+        self.assertEqual(transaction.count("-D PREROUTING"), 2)
+        self.assertEqual(transaction.count("-A PREROUTING"), 1)
+        self.assertNotIn("--dport 9000", transaction)
+        self.assertNotIn("-F", transaction)
+        self.assertNotIn("*filter", transaction)
+
+    def test_validation_failure_leaves_rules_state_and_nodes_unchanged(self):
+        with self.assertRaises(hop.HoppingError):
+            self.setup(FakeBackend(fail_validate=True))
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertFalse(self.args.state_file.exists())
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+
+    def test_reload_failure_rolls_back_nat_and_allocation(self):
+        backend = FakeBackend(fail_reload=True)
+        with self.assertRaises(hop.HoppingError):
+            self.setup(backend)
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertFalse(self.args.state_file.exists())
+        self.assertEqual(backend.reloads, 2)
+
+    def test_missing_runtime_rule_rolls_back_before_success_is_recorded(self):
+        backend = FakeBackend(fail_verify=True)
+        with self.assertRaises(hop.HoppingError):
+            self.setup(backend)
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertFalse(self.args.state_file.exists())
+
+    def test_state_write_failure_restores_previous_nat(self):
+        real_write = hop.atomic_write
+
+        def fail_state(path, text, *args, **kwargs):
+            if path == self.args.state_file:
+                raise OSError("disk full")
+            return real_write(path, text, *args, **kwargs)
+
+        with patch.object(hop, "atomic_write", side_effect=fail_state), self.assertRaises(hop.HoppingError):
+            self.setup()
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertFalse(self.args.state_file.exists())
+
+    def test_deleting_node_removes_owned_nat_and_nothing_else(self):
+        self.setup()
+        self.node.unlink()
+        state = hop.configure(self.args, "sync", FakeBackend(), occupied=set())
+        self.assertEqual(state["nodes"], {})
+        self.assertEqual(self.before.read_text(), FILTER)
+
+    def test_changed_listener_updates_target_without_rerandomizing_range(self):
+        original = self.setup()
+        self.save_node(self.node.name, 2000)
+        expected = self.node.read_bytes()
+        updated = hop.configure(self.args, "sync", FakeBackend(), occupied=set())
+        before = next(iter(original["nodes"].values()))
+        after = next(iter(updated["nodes"].values()))
+        self.assertEqual((before["start"], before["end"]), (after["start"], after["end"]))
+        self.assertEqual(after["port"], 2000)
+        self.assertEqual(self.node.read_bytes(), expected)
+
+    def test_ipv6_and_domain_exports_remain_single_port(self):
+        state = self.setup()
+        self.assertIsNotNone(hop.client_range(state, self.node.name, 0, 30251, "93.184.216.34"))
+        for address in ("2606:4700::1111", "example.com"):
+            self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, address))
+        self.assertIsNone(hop.client_range(state, self.node.name, 0, 30252, "93.184.216.34"))
+
+    def test_bad_state_never_causes_fresh_random_allocation(self):
+        self.args.state_file.parent.mkdir()
+        self.args.state_file.write_text("{broken")
+        with self.assertRaises(hop.HoppingError):
+            self.setup()
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+
+    def test_direct_uri_requires_matching_listener_and_ipv4(self):
+        state = self.setup()
+        expected = next(iter(state["nodes"].values()))
+        command = [sys.executable, str(Path(hop.__file__)), "--state-file", str(self.args.state_file),
+                   "uri", self.node.name, "--listen-port"]
+        for listener, address, active in ((30251, "93.184.216.34", True), (30252, "93.184.216.34", False),
+                                          (30251, "2606:4700::1111", False)):
+            result = subprocess.run(command + [str(listener), "--server", address], text=True,
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            value = "mport=" + str(expected["start"]) + "-" + str(expected["end"]) if active else ""
+            self.assertEqual(result.stdout.strip(), value)
+
+    def test_backend_never_invokes_allow_deny_enable_or_user_rule_writes(self):
+        backend = hop.UfwBackend()
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="Status: active\n")) as run:
+            backend.active()
+            backend.validate(FILTER)
+            backend.reload()
+            backend.verify([])
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["ufw", "reload"], commands)
+        self.assertFalse(any(cmd[:2] in (["ufw", "allow"], ["ufw", "deny"], ["ufw", "enable"], ["ufw", "disable"]) for cmd in commands))
+
+
+if __name__ == "__main__":
+    unittest.main()

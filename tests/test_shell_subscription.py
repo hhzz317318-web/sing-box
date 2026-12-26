@@ -102,7 +102,7 @@ subscription_python
 touch "$is_sub_settings"
 subscription_fingerprint() { echo UNEXPECTED_SCAN >>"$is_core_dir/calls"; return 1; }
 subscription_run() { echo UNEXPECTED_REFRESH >>"$is_core_dir/calls"; }
-for command in status info help version url sub subscription; do
+for command in status info help version url sub subscription hy2-hop; do
     subscription_watch_begin "$command"
     subscription_auto_refresh
 done

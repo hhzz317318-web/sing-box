@@ -39,6 +39,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python tests/verify_native.py --download-tools
+      - name: Verify Hy2 hopping through IPv4 NAT in isolated networks
+        if: matrix.python == '3.12'
+        run: |
+          test_python=$(command -v python)
+          test_core=$(find "$PWD/.test-output/tools/sing-box" -type f -name sing-box -print -quit)
+          sudo "$test_python" tests/verify_hy2_nat.py --sing-box "$test_core"
 
   release:
     needs: test

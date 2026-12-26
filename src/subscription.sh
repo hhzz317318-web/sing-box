@@ -63,11 +63,11 @@ subscription_fingerprint() (
 
 subscription_watch_begin() {
     is_sub_watch_active=
-    [[ -f $is_sub_settings ]] || return 0
+    [[ -f $is_sub_settings || -f ${is_hy2_hopping_state:-/nonexistent} ]] || return 0
     # These commands cannot change node connection parameters. In particular,
     # viewing URLs/status and manually refreshing must not trigger a second write.
     case $1 in
-    sub | subscription | i | info | s | status | v | ver | version | h | help | --help | ip | url | qr | debug | log | bbr | dns | start | stop | r | restart | t | test | get-port | u | up | update | U | update.sh | bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
+    hy2-hop | sub | subscription | i | info | s | status | v | ver | version | h | help | --help | ip | url | qr | debug | log | bbr | dns | start | stop | r | restart | t | test | get-port | u | up | update | U | update.sh | bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
         return 0 ;;
     esac
     is_sub_before=$(subscription_fingerprint) || {
@@ -79,13 +79,17 @@ subscription_watch_begin() {
 }
 
 subscription_auto_refresh() {
-    [[ $is_sub_watch_active == 1 && $BASHPID == "$is_sub_watch_pid" && -f $is_sub_settings && -f $is_sh_dir/src/subscription.py && $(type -P python3) ]] || return 0
+    [[ $is_sub_watch_active == 1 && $BASHPID == "$is_sub_watch_pid" && $(type -P python3) ]] || return 0
     local sub_after
     sub_after=$(subscription_fingerprint) || {
         echo "无法检查节点变更，请运行 sb sub refresh。" >&2
         return 0
     }
     [[ $sub_after != "$is_sub_before" ]] || return 0
+    if declare -F hy2_hopping_sync_existing >/dev/null; then
+        hy2_hopping_sync_existing || return 0
+    fi
+    [[ -f $is_sub_settings && -f $is_sh_dir/src/subscription.py ]] || return 0
     if ! subscription_run refresh >/dev/null; then
         echo "订阅刷新失败，请运行 sb sub refresh 检查。" >&2
     fi

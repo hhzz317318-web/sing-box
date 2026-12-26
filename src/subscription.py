@@ -24,6 +24,8 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 
+import hy2_hopping
+
 
 FILES = ("v2rayn.txt", "shadowrocket.txt", "mihomo.yaml", "sing-box.json")
 CLIENTS = ("v2rayN", "Shadowrocket", "Mihomo", "sing-box")
@@ -285,6 +287,10 @@ def client_tls(args, config_path, document, inbound, mapped_host):
 
 def node_outbounds(args, settings):
     nodes, skipped, seen = [], [], set()
+    try:
+        hop_state = hy2_hopping.read_state(args.conf_dir.parent / "hy2-hopping" / "state.json")
+    except hy2_hopping.HoppingError as error:
+        raise SubscriptionError(str(error)) from None
     if not args.conf_dir.is_dir():
         raise SubscriptionError("本机节点配置目录不存在")
     for path in sorted(args.conf_dir.glob("*.json")):
@@ -345,6 +351,12 @@ def node_outbounds(args, settings):
                     if protocol == "hysteria2" and inbound.get("obfs"):
                         node["obfs"] = {"type": required(inbound["obfs"], "type"),
                                         "password": required(inbound["obfs"], "password")}
+                    if protocol == "hysteria2":
+                        ports = hy2_hopping.client_range(hop_state, path.name, inbound_index - 1, port, server)
+                        if ports:
+                            node["server_ports"] = [ports.replace("-", ":")]
+                            node["hop_interval"] = str(hy2_hopping.INTERVAL) + "s"
+                            node["_hy2_hop_range"] = ports
                     if protocol == "socks":
                         node.update({"version": "5", "username": required(user, "username"),
                                      "password": required(user, "password")})
@@ -434,6 +446,10 @@ def uri(node):
         query["congestion_control"] = node["congestion_control"]
     if protocol == "hysteria2" and node.get("_certificate_sha256"):
         query["pinSHA256"] = node["_certificate_sha256"]
+    if protocol == "hysteria2" and node.get("_hy2_hop_range"):
+        # v2rayN/System.Uri needs a numeric authority port. These two GUI
+        # subscriptions carry the range in the established mport extension.
+        query["mport"] = node["_hy2_hop_range"]
     if node.get("obfs"):
         query.update(obfs=node["obfs"]["type"], **{"obfs-password": node["obfs"]["password"]})
     return (protocol + "://" + credentials + "@" + authority(node["server"], node["server_port"]) +
@@ -456,6 +472,9 @@ def mihomo_node(node):
         result.update(cipher="auto", alterId=node.get("alter_id", 0))
     if protocol == "tuic":
         result["congestion-controller"] = node["congestion_control"]
+    if protocol == "hysteria2" and node.get("_hy2_hop_range"):
+        result["ports"] = node["_hy2_hop_range"]
+        result["hop-interval"] = hy2_hopping.INTERVAL
     if tls:
         if protocol in ("vmess", "vless"):
             result["tls"] = True

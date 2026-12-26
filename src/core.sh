@@ -199,6 +199,10 @@ is_test() {
 }
 
 is_port_used() {
+    if declare -F hy2_port_reserved >/dev/null && hy2_port_reserved "$1"; then
+        echo "$1"
+        return
+    fi
     if [[ $(type -P netstat) ]]; then
         [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
         echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
@@ -347,6 +351,9 @@ create() {
         [[ $is_config_file ]] && is_no_del_msg=1 && del $is_config_file
         # save json to file
         cat <<<$is_new_json >$is_json_file
+        if [[ $is_protocol == hysteria2 ]] && declare -F hy2_hopping_auto_setup >/dev/null; then
+            hy2_hopping_auto_setup "$is_config_name"
+        fi
         if [[ $is_new_install ]]; then
             # config.json
             create config.json
@@ -695,6 +702,9 @@ uninstall() {
     else
         ask string y "是否卸载 ${is_core_name}? [y]:"
     fi
+    if [[ -f $is_hy2_hopping_state ]]; then
+        hy2_hopping_run disable || return 1
+    fi
     if [[ -f $is_sub_settings ]]; then
         subscription_run disable || return 1
     fi
@@ -995,6 +1005,10 @@ add() {
         host=
     fi
 
+    if [[ ${is_new_protocol,,} == hysteria2 && ! $is_change && ! $is_use_port ]]; then
+        get_port
+        port=$tmp_port
+    fi
     if [[ $is_use_tls ]]; then
         if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen && ! $is_dont_test_host ]]; then
             # test auto tls
@@ -1435,7 +1449,11 @@ info() {
         is_info_show=(0 1 2 10 8 9 20)
         # fix xray core for client use.
         is_sha256=$(openssl x509 -noout -fingerprint -sha256 -in $is_core_dir/bin/tls.cer | sed 's/.*=//;s/://g')
-        is_url="$is_protocol://$password@$is_addr:$port?alpn=h3&insecure=1&allowInsecure=1&pinSHA256=$is_sha256#233boy-$net-$is_addr"
+        is_hy2_hop_params=
+        if declare -F hy2_hopping_uri_params >/dev/null; then
+            is_hy2_hop_params=$(hy2_hopping_uri_params "$is_config_name" "$ip" "$port")
+        fi
+        is_url="$is_protocol://$password@$is_addr:$port?alpn=h3&insecure=1&allowInsecure=1&pinSHA256=$is_sha256${is_hy2_hop_params:+&$is_hy2_hop_params}#233boy-$net-$is_addr"
         is_info_str=($is_protocol $is_addr $port $password tls h3 "true (设置, 固定证书>证书指纹(SHA-256): $is_sha256)")
         ;;
     tuic)
@@ -1693,6 +1711,9 @@ is_main_menu() {
 # check prefer args, if not exist prefer args and show main menu
 main() {
     case $1 in
+    hy2-hop)
+        hy2_hopping "${@:2}"
+        ;;
     sub | subscription)
         subscription "${@:2}"
         ;;
