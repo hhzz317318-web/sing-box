@@ -8,11 +8,15 @@ import sys
 import tarfile
 
 
-VERSION = "v1.28"
+VERSION = "v1.29"
 # install.sh pins this verifier in turn. Exclude only that literal in install.sh.
-CODE_SHA256 = "e8fcb0e805069ee3599549dc141a11b467bfd1c0be2da25269aea84dac99f59c"
+CODE_SHA256 = "8e89365478e4e565a91559a6fc5737890710db03442324c514eab53c655602ba"
 REQUIRED = {"install.sh", "sing-box.sh", "src/init.sh", "src/core.sh", "src/download.sh",
             "src/subscription.sh", "src/subscription.py"}
+
+
+class RollbackError(RuntimeError):
+    """The previous script tree needs manual recovery."""
 
 
 def code_digest(files):
@@ -79,8 +83,8 @@ def check_copy(directory, files):
         raise ValueError("entry point is not executable")
 
 
-def switch_scripts(source, target):
-    """Install a verified or explicitly local source, preserving operator files."""
+def switch_scripts(source, target, verify=None):
+    """Keep the previous tree until the caller also accepts the running upgrade."""
     import fcntl
     import tempfile
     import time
@@ -114,15 +118,19 @@ def switch_scripts(source, target):
                     os.fsync(out.fileno())
             (stage / "sing-box.sh").chmod(0o755)
             check_copy(stage, files)
-            exchange_dirs(stage, target)
             try:
+                exchange_dirs(stage, target)
                 check_copy(target, files)
                 os.fsync(parent_fd)
-            except (OSError, ValueError, KeyboardInterrupt):
-                try:
-                    exchange_dirs(stage, target)
-                except OSError:
-                    sys.exit("自动回滚失败，旧版脚本仍在 " + str(stage))
+                if verify is not None:
+                    verify()
+            except BaseException:
+                if os.path.samestat(stage_stat, target.lstat()):
+                    try:
+                        exchange_dirs(stage, target)
+                        os.fsync(parent_fd)
+                    except OSError:
+                        raise RollbackError("脚本回滚异常，请检查备份目录 " + str(stage)) from None
                 raise
             return stage
         finally:
@@ -135,7 +143,7 @@ def switch_scripts(source, target):
 
 def list_backups(core_dir, caddy_bin):
     """Report logical file sizes without following links or removing backups."""
-    candidates = [*core_dir.glob("sh-backup-*"), *core_dir.glob(".sh-previous.*"),
+    candidates = [*core_dir.glob("sh-backup-*"), *core_dir.glob("upgrade-data-*"), *core_dir.glob(".sh-previous.*"),
                   *(core_dir / "bin").glob(".program-previous.*"),
                   *caddy_bin.parent.glob(".program-previous.*")]
     count = total = 0
@@ -157,10 +165,9 @@ def list_backups(core_dir, caddy_bin):
 
 def main():
     if sys.argv[1:2] == ["switch"]:
-        try:
-            print(switch_scripts(Path(sys.argv[2]), Path(sys.argv[3])))
-        except (OSError, SyntaxError, ValueError, KeyboardInterrupt):
-            sys.exit("脚本升级失败，已保留原版本。请检查磁盘空间、权限和文件系统的目录交换支持。")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import upgrade
+        upgrade.main(Path(sys.argv[2]), Path(sys.argv[3]))
         return
     if sys.argv[1:2] == ["backups"]:
         try:

@@ -229,13 +229,75 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_self_signed_hysteria_fingerprint_is_preserved(self):
         certificate = self.args.conf_dir.parent / "bin" / "tls.cer"
-        outputs, _ = sub.render(self.args, self.settings)
+        path = self.args.conf_dir / "Hysteria2.json"
+        document = sub.read_json(path)
+        document["inbounds"][0]["obfs"] = {"type": "salamander", "password": "test+?#&="}
+        path.write_text(json.dumps(document), encoding="utf-8")
+        outputs, report = sub.render(self.args, self.settings)
         expected = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
-        link = next(x for x in base64.b64decode(outputs["v2rayn.txt"]).decode().splitlines() if x.startswith("hysteria2://"))
-        self.assertEqual(parse_qs(urlsplit(link).query)["pinSHA256"], [expected])
+        for name in ("v2rayn.txt", "shadowrocket.txt"):
+            links = base64.b64decode(outputs[name]).decode().splitlines()
+            hy2 = urlsplit(next(x for x in links if x.startswith("hysteria2://")))
+            self.assertEqual(unquote(hy2.username), PASSWORD)
+            self.assertEqual(parse_qs(hy2.query, keep_blank_values=True),
+                             {"pinSHA256": [expected], "alpn": ["h3"], "sni": ["tls"],
+                              "obfs": ["salamander"], "obfs-password": ["test+?#&="]})
+            for scheme in ("trojan://", "tuic://"):
+                query = parse_qs(urlsplit(next(x for x in links if x.startswith(scheme))).query)
+                self.assertEqual((query["insecure"], query["allowInsecure"]), (["1"], ["1"]))
+        self.assertNotIn("AnyTLS", " ".join(report["warnings"]))
         self.assertNotIn("_certificate_sha256", outputs["sing-box.json"])
         trojan = next(n for n in json.loads(outputs["mihomo.yaml"])["proxies"] if n["type"] == "trojan")
         self.assertEqual(trojan["fingerprint"], expected)
+
+    def test_self_signed_hy2_uri_refuses_missing_or_invalid_pin(self):
+        nodes, _ = sub.node_outbounds(self.args, self.settings)
+        node = next(n for n in nodes if n["type"] == "hysteria2")
+        del node["_certificate_sha256"]
+        for bad in (None, "", "a" * 63, "z" * 64):
+            if bad is not None:
+                node["_certificate_sha256"] = bad
+            with self.subTest(pin=bad), self.assertRaises(sub.CertificateError):
+                sub.uri(node)
+
+    def test_public_hy2_and_anytls_have_no_pin_or_skip_flags(self):
+        path = self.args.conf_dir / "Hysteria2.json"
+        document = sub.read_json(path)
+        document["inbounds"][0]["tls"] = {"enabled": True, "alpn": ["h3"],
+                                            "acme": {"domain": ["hy2.example.com"]}}
+        path.write_text(json.dumps(document), encoding="utf-8")
+        outputs, report = sub.render(self.args, self.settings)
+        for name in ("v2rayn.txt", "shadowrocket.txt"):
+            links = base64.b64decode(outputs[name]).decode().splitlines()
+            for scheme, host in (("hysteria2", "hy2.example.com"), ("anytls", "anytls.example.com")):
+                link = urlsplit(next(x for x in links if x.startswith(scheme + "://")))
+                self.assertEqual(link.hostname, host)
+                query = parse_qs(link.query, keep_blank_values=True)
+                self.assertEqual(query["sni"], [host])
+                self.assertFalse({"insecure", "allowInsecure", "pinSHA256"} & query.keys())
+        self.assertFalse(any("Hy2" in w or "AnyTLS" in w for w in report["warnings"]))
+
+    def test_self_signed_anytls_warns_for_uris_and_pins_full_profiles(self):
+        path = self.args.conf_dir / "AnyTLS.json"
+        document = sub.read_json(path)
+        document["inbounds"][0]["tls"] = sub.read_json(self.args.conf_dir / "Trojan.json")["inbounds"][0]["tls"]
+        path.write_text(json.dumps(document), encoding="utf-8")
+        outputs, report = sub.render(self.args, self.settings)
+        for name in ("v2rayn.txt", "shadowrocket.txt"):
+            links = base64.b64decode(outputs[name]).decode().splitlines()
+            link = urlsplit(next(x for x in links if x.startswith("anytls://")))
+            self.assertEqual(parse_qs(link.query, keep_blank_values=True),
+                             {"sni": ["tls"], "insecure": ["1"], "allowInsecure": ["1"]})
+        warning, = [w for w in report["warnings"] if "AnyTLS" in w]
+        self.assertIn("未固定证书", warning)
+        self.assertNotIn(PASSWORD, warning)
+        pem, spki = TEST_CERTS[0]
+        node = next(n for n in json.loads(outputs["sing-box.json"])["outbounds"] if n["type"] == "anytls")
+        self.assertNotIn("insecure", node["tls"])
+        self.assertEqual(node["tls"]["certificate_public_key_sha256"], [spki])
+        proxy = next(n for n in json.loads(outputs["mihomo.yaml"])["proxies"] if n["type"] == "anytls")
+        self.assertFalse(proxy["skip-cert-verify"])
+        self.assertEqual(proxy["fingerprint"], hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest())
 
     def test_shared_fingerprint_is_read_once_per_refresh_and_tracks_rotation(self):
         certificate = self.args.conf_dir.parent / "bin" / "tls.cer"
@@ -391,7 +453,10 @@ class SubscriptionTests(unittest.TestCase):
         for name in ("v2rayn.txt", "shadowrocket.txt"):
             link = next(x for x in base64.b64decode(outputs[name]).decode().splitlines() if x.startswith("hysteria2://"))
             self.assertEqual(urlsplit(link).port, listen)
-            self.assertEqual(parse_qs(urlsplit(link).query)["mport"], ["42000-44999"])
+            query = parse_qs(urlsplit(link).query, keep_blank_values=True)
+            self.assertEqual(query["mport"], ["42000-44999"])
+            self.assertEqual(query["pinSHA256"], [proxy["fingerprint"]])
+            self.assertFalse({"insecure", "allowInsecure"} & query.keys())
         self.assertEqual(node_path.read_bytes(), original)
         self.assertNotIn("_hy2_hop", outputs["sing-box.json"])
 

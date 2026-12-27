@@ -22,8 +22,8 @@
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh &&
-  printf '%s  %s\n' f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348 "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
+  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
   bash "$f"
 )
 ```
@@ -43,68 +43,79 @@ IP 探测通过 HTTPS 查询公网地址，不会上传节点内容、密码或�
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh &&
-  printf '%s  %s\n' f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348 "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
+  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script
 )
 ```
 
-备份位于 `/etc/sing-box/sh-backup-时间-随机数`。旧版域名订阅的设置只有在新 IP 证书通过校验后才完成迁移。
-迁移成功后，需要在客户端重新导入新的 IP 订阅 URL。旧域名的订阅路由会被替换，不再用于下载订阅。
-仅升级脚本、暂不迁移订阅时，增加 `--no-subscription`。
+仅在从未配置过订阅时，迁移命令才会在脚本升级完成后另行执行首次订阅设置。首次设置失败时可单独运行 `sb sub setup` 重试。已配置或已关闭的订阅沿用原设置，升级不会重置令牌、地址或开启状态。
+仅升级管理脚本时，增加 `--no-subscription`。此选项阻止首次配置，已开启的订阅仍会自动刷新并复检。
 
 已经切换到本 fork 的用户，也可以先 `sb update sh`，再 `sb sub setup`。
 仅更新脚本不会自动更换旧版正在工作的域名路由；运行 setup 才会申请 IP 证书、切换下载入口。
 旧版 `--subscription-domain` 参数会明确报错，避免继续依赖域名。
 
 Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
-回滚前先 `sb sub disable`，再把对应备份目录的内容复制回 `/etc/sing-box/sh/`。
+健康门回滚无需关闭订阅。主动运行 `sb sub disable` 会撤销下载地址。
 
 ### 保持现有节点和订阅入口升级
 
-已经使用本 fork v1.27 的公网 IP HTTPS 订阅时，可在 root 终端直接执行单行命令。v1.27 会核对指定版本的压缩包校验文件和 GitHub 发布附件的 SHA-256，备份路径为 `/etc/sing-box/.sh-previous.*`。
-
-```bash
-sb update sh v1.28 && sb sub refresh
-```
-
-**完整升级命令**适用于更早版本或希望直接使用 v1.28 安装器的用户。它额外核对安装器的固定 SHA-256，并从本次升级起使用新版目录整体切换及回滚机制。两种方式任选一种，均保留节点配置、UUID、密码、端口、密钥、订阅令牌和 Caddy 路由。不会重建节点或重新申请订阅证书。
+从 v1.25、v1.28 等旧版本升级时，请用 [README 的单行升级命令](../README.md)或下面的完整命令。两种方式都先校验 v1.29 安装器，再执行健康门，保留节点配置、密钥、订阅令牌和 Caddy 路由。不重新申请证书。
 
 ```bash
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh &&
-  printf '%s  %s\n' f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348 "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
+  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script --no-subscription
-) && sb sub refresh
+)
 ```
 
-刷新会将现有订阅文件迁移为整批发布，原订阅 URL 保持不变。首次接入本 fork 或尚未成功开启 HTTPS 订阅时，仍使用前面的完整迁移命令。
+成功后只需在客户端更新原订阅。已关闭订阅的服务器可单独运行 `sb sub setup` 主动开启订阅。
 
 从 v1.24 起，`sb update core`、`sb update caddy` 先在临时目录验证新程序及现有配置，再替换程序并检查服务。启动失败会恢复旧程序并返回失败；现有节点配置不作修改。`sb update sh` 先验证脚本包校验值与 Bash 语法，保留本地附加文件，并显示旧版本备份路径。
 
 ## 脚本升级与备份
 
-`sb update sh` 由已安装的脚本执行，因此从 v1.27 使用单行命令升级时，仍由 v1.27 备份和切换目录。
+`sb update sh` 由已安装版本执行。**从旧版首次升级到 v1.29 须用上方安装器才能启用健康门**。从 v1.29 起，后续升级管理脚本直接运行 `sb update sh`，无需追加 `sb sub refresh`。更新内核和 Caddy 仍沿用各自的配置检查与服务重启回滚流程。
 
-v1.28 安装器和 v1.28 的脚本更新命令先在原目录旁准备完整副本，保留自定义文件，校验代码后通过 Linux 目录交换整体切换。切换后复核失败会尝试换回旧目录。如果文件系统不支持目录交换，升级会停止，原脚本目录保持可用。节点、订阅设置与 UFW 配置位于脚本目录之外。
+从 v1.28 起，安装器和脚本更新命令先在原目录旁准备完整副本，保留自定义文件，校验代码后通过 Linux 目录交换整体切换。切换后复核失败会尝试换回旧目录。如果文件系统不支持目录交换，升级会停止，原脚本目录保持可用。节点、订阅设置与 UFW 配置位于脚本目录之外。
 
-运行 `sb backups` 查看脚本目录备份和程序备份的路径、文件大小与合计。统计以文件大小为准，可能与磁盘实际分配空间不同。命令不会读取节点凭据或删除备份。订阅刷新是升级后的独立步骤，刷新失败时请修复提示的问题并重新运行 `sb sub refresh`。
+1. **预检。** 请暂停其他管理操作。核对 sing-box 服务、实际由该程序持有的 TCP/UDP 监听、节点及凭据文件、Hy2 跳跃状态、受管 NAT 规则和 UFW 放行清单。已开启订阅时，用原版生成逻辑核对旧文件，检查 Caddy、凭据权限与四类 HTTPS 下载。已有关键故障会阻止切换。
+2. **备份与切换。** 旧脚本保留在 `/etc/sing-box/sh-backup-*`，配置、证书、规则文件、已开启订阅的导出及报告另存到仅 root 可访问的 `/etc/sing-box/upgrade-data-*`。备份含敏感信息，请勿分享。用 `sb backups` 查看占用，不会自动删除备份。
+3. **刷新和复检。** 仅刷新原先已开启的订阅。复用 `sb sub health`，核对四种导出内容、证书链、地址、节点数和运行状态，再对比入站、配置及 UFW。关键检查失败时等待 2 秒再查一次。出口 IP 探测失败或不一致、有效证书不足 24 小时到期只告警。手动健康检查仍会报告这些异常。
+4. **失败处理。** 无法刷新、关键检查复查仍失败或发现配置变化时，撤销本次订阅发布和脚本切换，复检旧版本并返回失败。只回滚本次写入，不覆盖外部修改的节点、密钥、订阅设置或防火墙，不重载 UFW。若仍异常，保留备份，检查 `sb v`、`sb sub health`、`sb hy2-hop status` 及服务状态后再重试。断电或进程被强制终止后需要人工复核。
 
-## v1.28 安全说明
+## v1.29 安全说明
 
-**安装与更新。** README 单行安装命令和本页完整命令都固定下载 `v1.28/install.sh`，先核对 SHA-256 再执行。单行安装命令在 Bash 变量中保存待执行的脚本，完整命令使用临时文件。安装器只下载同版本脚本包，校验压缩包和内置检查器，再由检查器核对版本、文件类型和执行代码的摘要。首次安装默认使用 sing-box 1.14.11、Caddy 2.11.9 和 jq 1.8.2。仅在需要下载安装时核对相应的 amd64 或 arm64 摘要，已有 jq 和通过系统包管理器安装的依赖沿用系统管理方式。
+**安装与更新。** README 单行安装命令和本页完整命令都固定下载 `v1.29/install.sh`，先核对 SHA-256 再执行。单行安装命令在 Bash 变量中保存待执行的脚本，完整命令使用临时文件。安装器只下载同版本脚本包，校验压缩包和内置检查器，再由检查器核对版本、文件类型和执行代码的摘要。首次安装默认使用 sing-box 1.14.11、Caddy 2.11.9 和 jq 1.8.2。仅在需要下载安装时核对相应的 amd64 或 arm64 摘要，已有 jq 和通过系统包管理器安装的依赖沿用系统管理方式。
 
-- `sb update sh v1.28` 可指定脚本版本。原有 `sb update core`、`sb update sh` 和 `sb update caddy` 不指定版本时仍查询最新正式版，再按确定的标签下载。升级管理脚本不会自动替换已安装的内核或 Caddy。
+- `sb update sh v1.29` 可指定脚本版本。原有 `sb update core`、`sb update sh` 和 `sb update caddy` 不指定版本时仍查询最新正式版，再按确定的标签下载。升级管理脚本不会自动替换已安装的内核或 Caddy。
 - 其他版本使用 GitHub 官方仓库该标签下的精确文件名和 SHA-256 摘要。旧版本缺少摘要、API 限流或校验不一致时会停止。请勿通过关闭 HTTPS 验证绕过检查。`-l` 和 `-f` 使用操作者提供的本地文件，请先独立核实来源。
 - 安装器中的固定摘要能检测下载文件被替换。若复制命令的页面本身被篡改，攻击者也可能替换命令中的摘要。请从可信渠道核对入口和摘要。这里没有假设每个上游都提供可独立验证的签名。
 
-**节点证书。** 直连节点沿用原有 `bin/tls.cer` 和私钥。sing-box 1.13+ 使用 `certificate_public_key_sha256` 固定公钥，Mihomo 使用 `fingerprint` 固定整张证书。REALITY、代理域名和受信任的公网证书保持原有验证方式。Hy2 分享链接带 `pinSHA256`，部分 URI 仍包含跳过常规验证的兼容参数。请确认客户端确实执行固定校验，无法确认时优先使用支持固定校验的完整配置。
+### 节点证书与分享链接
+
+订阅下载的 HTTPS 证书只保护下载过程。下表说明客户端连接节点时如何验证服务端身份。直连自签名节点沿用原有 `bin/tls.cer` 和私钥。
+
+| 导入方式 | 直连自签名节点的验证方式 |
+| --- | --- |
+| Hy2 分享链接、二维码、v2rayN 和 Shadowrocket 订阅 | 用 `pinSHA256` 指定服务端证书的 SHA-256 指纹。从 v1.29 起不再发送 `insecure` 或 `allowInsecure`，保留原有的 SNI、ALPN、混淆和跳跃参数（如有）。 |
+| AnyTLS 分享链接、二维码、v2rayN 和 Shadowrocket 订阅 | **未固定证书**。链接包含 `insecure=1` 和 `allowInsecure=1`，允许客户端跳过证书验证。需要校验身份时请用下列完整配置，或给 AnyTLS 节点配置受信任的域名证书。 |
+| sing-box 1.13+ 完整配置 | 使用 `certificate_public_key_sha256` 固定公钥，适用于 Hy2 和 AnyTLS 等直连自签名节点。 |
+| Mihomo 完整配置 | 使用 `fingerprint` 固定整张证书，保持 `skip-cert-verify: false`。 |
+
+[Hy2 URI 规范](https://v2.hysteria.network/docs/developers/URI-Scheme/)定义了 `pinSHA256`。具体执行方式取决于客户端版本和内核。例如 [v2rayN 7.25.6](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Handler/Fmt/Hysteria2Fmt.cs#L154-L174) 读到指纹后仍可能在内部开启跳过常规验证。请在临时副本中只改动一位指纹，断开旧连接并重新连接同一节点。正确指纹能连、错误指纹被拒绝才能确认当前组合有效。若仅带指纹的自签名链接无法连接，优先改用完整配置。
+
+[AnyTLS URI 规范](https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md)没有定义通用的证书固定参数。v2rayN 7.25.6 的[通用解析器](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Handler/Fmt/BaseFmt.cs#L185-L199)可读取 `pcs`，但其 [sing-box 配置生成器](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Services/CoreConfig/Singbox/SingboxOutboundService.cs#L433-L477)未把这个字段转换为证书校验配置。此处不向 AnyTLS 链接添加未经验证的指纹参数。使用受信任域名证书的 AnyTLS 节点保留常规验证，不加跳过验证参数。REALITY 和反向代理节点维持原有验证方式。
 
 更换节点证书后执行 `sb sub refresh`，并更新客户端订阅。证书缺失、无效或无法提取公钥时保留上一批订阅，避免下发缺少固定值的配置。此时旧凭据未被撤销。若因节点证书异常无法重置令牌，可用 `sb sub disable` 紧急停用订阅下载。
 
-**按需检查。** 运行 `sb sub health` 或在订阅菜单选择 7。它检查 Caddy 服务状态、证书链和订阅地址，核对本机 HTTPS 返回的四份文件与磁盘内容，并按当前节点和证书在内存中重新生成订阅进行比对。剩余时间不足 24 小时会提示检查续期。命令不修改节点、令牌、跳跃范围或 UFW，不启动守护进程，也不会自动修复。
+### 按需检查
+
+运行 `sb sub health` 或在订阅菜单选择 7。它检查 Caddy 服务状态、证书链和订阅地址，核对本机 HTTPS 返回的四份文件与磁盘内容，并按当前节点和证书在内存中重新生成订阅进行比对。剩余时间不足 24 小时会提示检查续期。命令不修改节点、令牌、跳跃范围或 UFW，不启动守护进程，也不会自动修复。
 
 文件核对 4/4 仅表示四份下载内容与本机文件一致。健康检查还会显示四个客户端各自能导入多少节点，以及是否有跳过记录。任一客户端为零时，检查会返回非零，详情可用 `sb sub status` 查看。删除最后一个节点后仍会清空导出内容，不会恢复已经删除的节点。
 
@@ -116,19 +127,19 @@ Linux 下还会检查设置、IP 订阅的 Caddy 站点配置及四份导出文�
 
 ## 使用 Release 安装包
 
-从 [v1.28 Release](https://github.com/hhzz317318-web/sing-box/releases/tag/v1.28) 获取 `code.tar.gz` 与 `code.tar.gz.sha256`，核实来源后上传到 VPS。先校验并进入独立目录，任一步失败请停止操作。
+从 [v1.29 Release](https://github.com/hhzz317318-web/sing-box/releases/tag/v1.29) 获取 `code.tar.gz` 与 `code.tar.gz.sha256`，核实来源后上传到 VPS。先校验并进入独立目录，任一步失败请停止操作。
 
 ```bash
 sha256sum -c code.tar.gz.sha256 &&
-mkdir sing-box-v1.28 &&
-tar -xzf code.tar.gz -C sing-box-v1.28 &&
-cd sing-box-v1.28
+mkdir sing-box-v1.29 &&
+tar -xzf code.tar.gz -C sing-box-v1.29 &&
+cd sing-box-v1.29
 ```
 
 已有 HTTPS 订阅并希望保留地址时，在解压目录执行以下命令。它沿用现有订阅设置，不重新探测公网 IP，不调整 Hy2 跳跃范围或 UFW 放行规则。
 
 ```bash
-bash install.sh --upgrade-script --no-subscription -l && sb sub refresh
+bash install.sh --upgrade-script --no-subscription -l
 ```
 
 已有节点、首次开启 HTTPS 订阅时使用 `bash install.sh --upgrade-script -l`。全新安装使用 `bash install.sh -l`。
@@ -184,8 +195,8 @@ Caddy 持续运行时会自动管理续期，不需要额外的 cron 任务；�
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh &&
-  printf '%s  %s\n' f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348 "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
+  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script
 )
 ```

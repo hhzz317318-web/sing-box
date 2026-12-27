@@ -1,28 +1,35 @@
-# 一键升级至 v1.28（保留现有节点和 UFW 放行规则）
+# 一键升级至 v1.29（保留现有节点和 UFW 放行规则）
 
-**本 fork v1.27 已开启公网 IP HTTPS 订阅**时，在 VPS 的 root 终端执行下面一行。它会备份并升级管理脚本，成功后才刷新订阅。若有直连自签名节点，请先确认 sing-box 客户端为 1.13+。
+**从本 fork v1.25、v1.28 等旧版本首次升级**，请在 VPS 的 root Bash 终端执行下面一行。它会校验并运行 v1.29 安装器，预检通过后备份、升级、刷新已启用的订阅并复检。若有直连自签名节点，请先确认 sing-box 客户端为 1.13+。
 
 ```bash
-sb update sh v1.28 && sb sub refresh
+(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh) && sha256sum -c <(echo '22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f  -') <<<"$s" && bash -c "$s" sb-install --upgrade-script --no-subscription)
 ```
 
 保留节点配置、密钥、订阅地址和 Hy2 跳跃范围。不会更新内核、修改 UFW 放行规则或重载 UFW。升级后在客户端刷新原订阅即可，无需重新导入或执行 `sb hy2-hop setup`。
 
-- 短命令沿用 v1.27 的备份和切换方式。如果当前版本更早，或希望本次升级就使用 v1.28 的整体切换与回滚保护，请用[完整升级命令](docs/subscription.md#保持现有节点和订阅入口升级)。
-- 用 `sb v` 查看版本，用 `sb sub health` 检查订阅。若刷新失败，修复提示的问题后再运行 `sb sub refresh`。
+- 旧版的 `sb update sh` 由旧脚本执行，首次升级要使用上面的命令才能获得健康门保护。从 v1.29 起，后续脚本升级用 `sb update sh` 即可，无需再追加刷新命令。
+- 升级中请暂停其他节点和防火墙操作。关键检查复查仍失败时，脚本会自动回滚并复检。若提示复检失败，请保留备份并按[健康门说明](docs/subscription.md#脚本升级与备份)排查。
 
 # 一键安装（无需域名）
 
 **全新 VPS** 先在防火墙和安全组放行 **TCP 80、443**，再在 root 的 **Bash** 终端执行下面一行。需有 `wget` 和 `sha256sum`，请完整复制，保留校验值后的两个空格。
 
 ```bash
-(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh) && sha256sum -c <(echo 'f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348  -') <<<"$s" && bash -c "$s")
+(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh) && sha256sum -c <(echo '22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f  -') <<<"$s" && bash -c "$s")
 ```
 
 校验通过后安装依赖、sing-box 和 Caddy，自动识别公网 IP，申请并续期 HTTPS 证书。首次签发最多等待 180 秒。按输出放行节点端口，用 `sb sub urls` 查看四类客户端的订阅链接。
 
 - 已有 233boy 脚本、旧域名订阅或首次开启 HTTPS 订阅，请用[保留节点的迁移命令](docs/subscription.md#迁移已有的-233boy-脚本)。
 - 需要指定 IP、跳过订阅或使用非 Bash 终端时，见[完整安装命令](docs/subscription.md#全新安装)。依赖检查报错时，见[排查步骤](docs/subscription.md#安装时报订阅依赖检查失败)。
+
+## v1.29 升级健康门与证书校验
+
+- 核对 sing-box 的实际 TCP/UDP 入站、节点配置、Hy2 跳跃、UFW 规则以及已启用的四类 HTTPS 订阅。预检异常时停止升级，切换后关键检查失败时恢复旧脚本和旧订阅。不会自动改写 UFW。
+
+- 自签名 Hy2 的订阅、单节点链接和二维码只用 `pinSHA256` 指定证书指纹，移除 `insecure` 和 `allowInsecure`。端口跳跃参数保持不变。更新后请确认客户端能用正确指纹连接，并拒绝错误指纹。
+- **自签名 AnyTLS 分享链接会跳过证书验证，未固定证书。** 可改用 sing-box 或 Mihomo 完整订阅，也可为 AnyTLS 配置受信任的域名证书。[查看各类链接的验证方式](docs/subscription.md#节点证书与分享链接)
 
 ## v1.28 稳定性增强
 
@@ -33,8 +40,8 @@ sb update sh v1.28 && sb sub refresh
 
 ## 安装与订阅安全
 
-- 安装入口和脚本包固定为 `v1.28`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
-- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端，详见[证书与下载校验说明](docs/subscription.md#v128-安全说明)。
+- 安装入口和脚本包固定为 `v1.29`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
+- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端和内核，详见[证书与下载校验说明](docs/subscription.md#v129-安全说明)。
 - 请把订阅链接当作全部节点的密码保管。链接泄露时，先用 `sb sub reset-token` 撤销旧链接，再更换已泄露的节点密码或 UUID。升级不会自动重置这些凭据。
 - 运行 `sb sub health` 可检查 Caddy、凭据文件权限、HTTPS 证书剩余时间、出口 IP 和四类订阅内容。检查只在调用时运行，不写配置、不重启服务、不输出链接或令牌。出口 IP 查询会访问 Cloudflare 或 ipify，订阅检查只连接本机。
 

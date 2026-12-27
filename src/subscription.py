@@ -272,8 +272,8 @@ def client_tls(args, config_path, document, inbound, mapped_host):
         return tls  # Public Caddy certificate, not the backend's certificate.
     if source.get("alpn"):
         tls["alpn"] = list(source["alpn"])
-    # The original script uses a self-signed certificate for direct TLS nodes.
-    # Preserve that explicit compatibility setting; never copy key_path/private_key.
+    # Mark the built-in self-signed certificate for pinning by each exporter.
+    # Never copy key_path/private_key.
     if not domains:
         cert_path = source.get("certificate_path", "")
         builtin_cert = args.conf_dir.parent / "bin" / "tls.cer"
@@ -467,14 +467,17 @@ def uri(node):
             query["sni"] = tls["server_name"]
         if tls.get("alpn"):
             query["alpn"] = ",".join(tls["alpn"])
-        if tls.get("insecure"):
+        if protocol == "hysteria2" and (tls.get("insecure") or "_certificate_sha256" in node):
+            pin = node.get("_certificate_sha256")
+            if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", pin):
+                raise CertificateError("Hy2 自签名证书指纹无效，已停止生成订阅。")
+            query["pinSHA256"] = pin
+        elif tls.get("insecure"):
             query.update(insecure="1", allowInsecure="1")
         if tls.get("reality"):
             query.update(pbk=tls["reality"]["public_key"], sid=tls["reality"]["short_id"], fp="chrome")
     if protocol == "tuic":
         query["congestion_control"] = node["congestion_control"]
-    if protocol == "hysteria2" and node.get("_certificate_sha256"):
-        query["pinSHA256"] = node["_certificate_sha256"]
     if protocol == "hysteria2" and node.get("_hy2_hop_range"):
         # v2rayN/System.Uri needs a numeric authority port. These two GUI
         # subscriptions carry the range in the established mport extension.
@@ -554,9 +557,15 @@ def sing_box_node(node):
 def render(args, settings):
     nodes, skipped = node_outbounds(args, settings)
     report = {"nodes": len(nodes), "clients": {}, "skipped": skipped, "warnings": []}
-    if any(node.get("tls", {}).get("insecure") for node in nodes):
-        report["warnings"].append("自签名节点需 sing-box 1.13+ 或支持证书指纹的 Mihomo。"
-                                  "分享链接可能跳过验证，请确认客户端支持 Hy2 pinSHA256，其他协议请手动核对证书指纹。")
+    self_signed = {node["type"] for node in nodes if node.get("tls", {}).get("insecure")}
+    if self_signed:
+        report["warnings"].append("自签名节点的完整配置需 sing-box 1.13+ 或支持证书指纹的 Mihomo。")
+    if "hysteria2" in self_signed:
+        report["warnings"].append("Hy2 自签名分享链接使用 pinSHA256，请确认客户端和所选内核会拒绝错误指纹。")
+    if "anytls" in self_signed:
+        report["warnings"].append("AnyTLS 自签名分享链接跳过证书验证，未固定证书。请使用完整配置或受信任的域名证书。")
+    if self_signed - {"hysteria2", "anytls"}:
+        report["warnings"].append("其他自签名协议的分享链接可能跳过验证，请在客户端核对并固定证书指纹。")
     if any(node.get("_hy2_hop_range") for node in nodes):
         report["warnings"].append(
             f"Hy2 跳跃每个节点使用 {hy2_hopping.SIZE} 个外部 UDP 端口，请用 sb hy2-hop status 核对范围。"
@@ -867,9 +876,9 @@ def observed_ip(server):
     return None
 
 
-def service_active(init_system):
-    command = (["systemctl", "is-active", "--quiet", "caddy"] if init_system == "systemd"
-               else ["rc-service", "caddy", "status"])
+def service_active(init_system, service="caddy"):
+    command = (["systemctl", "is-active", "--quiet", service] if init_system == "systemd"
+               else ["rc-service", service, "status"])
     try:
         return subprocess.run(command, timeout=5, capture_output=True).returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -928,7 +937,8 @@ def credential_permissions_ok(args, settings):
     return True
 
 
-def health(args, settings):
+def health(args, settings, *, upgrade=False, renderer=None):
+    """Use the same checks during upgrades, with external observations advisory."""
     if not settings.get("enabled"):
         print("订阅已关闭，未发起网络检查。")
         return 1
@@ -944,13 +954,16 @@ def health(args, settings):
             print("公网出口 IP 与订阅地址一致")
         else:
             print("无法检测公网出口 IP" if not current else "公网出口 IP 与订阅地址不同，请核对多 IP 或 NAT 配置")
-            ok = False
+            if not upgrade:
+                ok = False
+            else:
+                print("警告：出口 IP 检测异常，请另行核对。")
     else:
         print("旧版域名订阅，跳过公网 IP 比对")
     # A working HTTP route may still serve an old generation after a key change.
     try:
-        current_files, report = render(args, settings)
-        fresh = all(not (args.output_dir / name).is_symlink() and
+        current_files, report = (renderer or render)(args, settings)
+        fresh = set(current_files) == set(FILES) and all(not (args.output_dir / name).is_symlink() and
                     (args.output_dir / name).read_bytes() == content.encode("utf-8")
                     for name, content in current_files.items())
     except (SubscriptionError, OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -964,6 +977,7 @@ def health(args, settings):
             if count == 0:
                 ok = False
         if not report["nodes"]:
+            ok = False
             print("没有可导出的节点。若已删除全部节点，请核对客户端是否保留了旧配置。")
         elif not all(report["clients"].values()):
             print("部分客户端没有可导入的节点，请运行 sb sub status 检查协议兼容性。")
@@ -990,7 +1004,8 @@ def health(args, settings):
         print(f"HTTPS 证书剩余 {hours:.1f} 小时")
         if hours < 24:
             print("证书不足 24 小时到期，请检查 Caddy 续期日志和验证端口")
-            ok = False
+            if not upgrade or hours <= 0:
+                ok = False
     print(f"本机 HTTPS 订阅内容核对通过 {passed}/{len(FILES)}，公网可达性需从外部确认。")
     ok = ok and passed == len(FILES)
     print("订阅健康检查通过。" if ok else "订阅健康检查未通过，请检查上述提示。")

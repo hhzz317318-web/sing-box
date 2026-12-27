@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -14,6 +15,9 @@ from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+import release
+import hy2_hopping
 
 
 def program(version):
@@ -27,7 +31,8 @@ class UpdateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="update-test-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name) / "sing-box"
+        self.root.mkdir()
         for name in ("bin", "conf", "sh", "caddy", "work"):
             (self.root / name).mkdir()
         for name in ("sing-box", "caddy"):
@@ -35,10 +40,30 @@ class UpdateTests(unittest.TestCase):
             path.write_bytes(program("old"))
             path.chmod(0o755)
         (self.root / "config.json").write_text("{}")
-        (self.root / "conf/node.json").write_text('{"uuid":"existing-node","password":"existing-password","listen_port":23456,"private_key":"keep-key"}')
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(self.udp.close)
+        self.udp.bind(("0.0.0.0", 0))
+        port = self.udp.getsockname()[1]
+        node = dict(type="hysteria2", listen="0.0.0.0", listen_port=port,
+                    users=[dict(uuid="existing-node", password="existing-password")], private_key="keep-key")
+        (self.root / "conf/node.json").write_text(json.dumps({"inbounds": [node]}))
         (self.root / "bin/tls.key").write_text("existing private certificate key")
         (self.root / "hy2-hopping").mkdir()
-        (self.root / "hy2-hopping/state.json").write_text('{"version":1,"applied":true,"nodes":{"node.json:0":{"file":"node.json","index":0,"port":23456,"start":42000,"end":44999,"enabled":true}}}')
+        state = dict(version=1, applied=True, nodes={"node.json:0": dict(file="node.json", index=0, port=port,
+                                                                       start=20000, end=22999, enabled=True)})
+        (self.root / "hy2-hopping/state.json").write_text(json.dumps(state))
+        # Private command fixtures: no requests to the host service manager or firewall.
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        for name, command in {
+            "systemctl": 'test "$*" = "is-active --quiet sing-box"',
+            "ufw": 'test "$*" = status && echo "Status: active"',
+            "iptables": "case \"$*\" in '-t nat -C PREROUTING '*) exit 0;; '-t nat -S PREROUTING') echo '"
+                        + hy2_hopping.nat_rules(state)[0] + "';; *) exit 1;; esac",
+        }.items():
+            tool = self.tools / name
+            tool.write_text("#!/bin/sh\n" + command + "\n")
+            tool.chmod(0o755)
         (self.root / "sh/operator-note").write_text("keep local script file")
         (self.root / "caddy/Caddyfile").write_text("existing Caddy configuration")
         self.node_files = {path: path.read_bytes() for path in (
@@ -47,11 +72,16 @@ class UpdateTests(unittest.TestCase):
         self.archive = self.root / "package.tar.gz"
         self.checksum = self.root / "checksum"
         self.metadata = self.root / "release.json"
-        for name in ("user.rules", "before.rules", "before6.rules", "user6.rules", "subscription/settings.json"):
-            path = self.root / name
+        for name in ("user.rules", "before.rules", "before6.rules", "user6.rules"):
+            path = self.root.parent / "ufw" / name
             path.parent.mkdir(exist_ok=True)
             path.write_text("unchanged sentinel " + name)
             self.node_files[path] = path.read_bytes()
+        settings = self.root / "subscription/settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps(dict(version=2, server="1.1.1.1", enabled=False,
+                                             token="a" * 64, https_port=443)))
+        self.node_files[settings] = settings.read_bytes()
 
     def tearDown(self):
         for path, data in self.node_files.items():
@@ -79,12 +109,18 @@ class UpdateTests(unittest.TestCase):
 
         filename = {"sh": "code.tar.gz", "core": "sing-box-9.99-linux-amd64.tar.gz",
                     "caddy": "caddy_9.99_linux_amd64.tar.gz"}[kind]
-        self.metadata.write_text(json.dumps({"tag_name": "v1.28" if kind == "sh" else "v9.99", "draft": False,
+        self.metadata.write_text(json.dumps({"tag_name": release.VERSION if kind == "sh" else "v9.99", "draft": False,
             "assets": [{"name": filename, "digest": "sha256:" + hashlib.sha256(self.archive.read_bytes()).hexdigest()}]}))
 
     def run_update(self, body, **options):
         environment = dict(os.environ, TEST_ARCHIVE=str(self.archive), TEST_CHECKSUM=str(self.checksum),
-                           TEST_METADATA=str(self.metadata), **options)
+                           TEST_METADATA=str(self.metadata), PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
+                           **options)
+        if "update sh " in body or "upgrade_script=1" in body:
+            # The test process owns the real UDP socket checked via /proc.
+            binary = self.root / "bin/sing-box"
+            binary.unlink()
+            binary.symlink_to(sys.executable)
         script = '''
 is_core=sing-box
 is_core_name=sing-box
@@ -179,15 +215,26 @@ update core v9.99
 
     def test_script_update_preserves_operator_files_and_nodes(self):
         self.package("sh")
-        result = self.run_update("update sh v1.28")
+        result = self.run_update(f"update sh {release.VERSION}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "sh/src/subscription.py").read_bytes(), (REPO / "src/subscription.py").read_bytes())
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
         self.assertNotIn("SERVICE", result.stdout)
 
+    def test_update_sh_returns_failure_after_automatic_health_rollback(self):
+        self.package("sh")
+        target = self.root / "sh"
+        inode = target.stat().st_ino
+        (self.tools / "systemctl").write_text(f'#!/bin/sh\ntest ! -f "{target}/sing-box.sh"\n')
+        result = self.run_update(f"update sh {release.VERSION}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("复检通过", result.stderr)
+        self.assertNotIn("更新成功", result.stdout)
+        self.assertEqual(target.stat().st_ino, inode)
+        self.assertEqual((target / "operator-note").read_text(), "keep local script file")
+        self.assertFalse((target / "sing-box.sh").exists())
+
     def test_atomic_script_switch_keeps_original_after_copy_or_exchange_failure(self):
-        sys.path.insert(0, str(REPO / "src"))
-        import release
         target = self.root / "sh"
         old = (target / "operator-note").read_bytes()
         original_inode = target.stat().st_ino
@@ -201,8 +248,6 @@ update core v9.99
             self.assertFalse(list(self.root.glob("sh-backup-*")))
 
     def test_post_switch_check_failure_rolls_back_whole_directory(self):
-        sys.path.insert(0, str(REPO / "src"))
-        import release
         target = self.root / "sh"
         inode = target.stat().st_ino
         with patch.object(release, "check_copy", side_effect=[None, ValueError("damaged")]) as verify:
@@ -216,14 +261,14 @@ update core v9.99
     def test_script_upgrade_never_follows_operator_symlinks(self):
         (self.root / "sh/src").symlink_to(self.root / "conf", target_is_directory=True)
         self.package("sh")
-        result = self.run_update("update sh v1.28")
+        result = self.run_update(f"update sh {release.VERSION}")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([p.name for p in (self.root / "conf").iterdir()], ["node.json"])
         self.assertTrue((self.root / "sh/src").is_symlink())
 
     def test_backups_reports_legacy_and_current_files_without_deleting(self):
         self.package("sh")
-        result = self.run_update("update sh v1.28")
+        result = self.run_update(f"update sh {release.VERSION}")
         self.assertEqual(result.returncode, 0, result.stderr)
         backup, = self.root.glob("sh-backup-*")
         self.assertEqual({p.name for p in backup.iterdir()}, {"operator-note"})
@@ -235,7 +280,8 @@ update core v9.99
         orig = {p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         result = self.run_update('is_sh_dir=$2; main backups')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("3 份备份", result.stdout)
+        self.assertIn("4 份备份", result.stdout)
+        self.assertIn("upgrade-data-", result.stdout)
         self.assertIn("1.00 MiB", result.stdout)
         self.assertNotIn("previous.link", result.stdout)
         self.assertEqual(orig, {p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
@@ -243,7 +289,7 @@ update core v9.99
     def test_wrong_script_checksum_preserves_existing_script(self):
         self.package("sh")
         self.checksum.write_text("0" * 64)
-        result = self.run_update("update sh v1.28")
+        result = self.run_update(f"update sh {release.VERSION}")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
         self.assertFalse((self.root / "sh/src").exists())
@@ -270,7 +316,7 @@ update core v9.99
 
     def test_changed_script_is_rejected_even_with_matching_release_checksums(self):
         self.package("sh", tamper=True)
-        result = self.run_update("update sh v1.28")
+        result = self.run_update(f"update sh {release.VERSION}")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("SERVICE", result.stdout)
         self.assertFalse((self.root / "sh/src").exists())
@@ -299,7 +345,7 @@ ufw() { touch "$is_core_dir/firewall-called"; exit 1; }
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = (self.root / "requests").read_text().splitlines()
         self.assertEqual(len(calls), 2)
-        self.assertTrue(all("/releases/download/v1.28/code.tar.gz" in call for call in calls))
+        self.assertTrue(all(f"/releases/download/{release.VERSION}/code.tar.gz" in call for call in calls))
         self.assertFalse((self.root / "firewall-called").exists())
         self.assertEqual((self.root / "sh/src/release.py").read_bytes(), (REPO / "src/release.py").read_bytes())
         self.assertTrue(list(self.root.glob("sh-backup-*")))

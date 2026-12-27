@@ -218,7 +218,7 @@ download() {
     # over or rewritten, and live programs are replaced with atomic renames.
     local replacement
     if [[ $kind == sh ]]; then
-        backup=$(python3 -I "$verifier" switch "$candidate" "$target") || {
+        backup=$(python3 -I -B "$verifier" switch "$candidate" "$target") || {
             rm -rf -- "$tmpdir"; return 1;
         }
     else

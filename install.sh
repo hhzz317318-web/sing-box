@@ -68,8 +68,8 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=hhzz317318-web/sing-box
-script_version=v1.28
-verifier_sha256=7778af5da7870b5bf465cb339cb597a9b166910261ea49c74f811f2f2e3739ad
+script_version=v1.29
+verifier_sha256=b2e2772a1205010ce24714a2e190ad56719741479e37d0cc1dd871400c2868d6
 is_pkg="wget tar bash python3 ca-certificates openssl"
 subscription_auto=1
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
@@ -128,7 +128,7 @@ show_help() {
     echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
     echo -e "  -v, --core-version <ver>        指定带官方 SHA256 的 $is_core_name 版本，例如 -v v1.14.11"
     echo -e "  --subscription                  启用公网 IP HTTPS 订阅（默认启用，自动识别 IP）"
-    echo -e "  --no-subscription               仅安装或迁移节点脚本，不配置订阅"
+    echo -e "  --no-subscription               不新建或重配订阅，升级时仍核对并刷新已启用的订阅"
     echo -e "  --subscription-address <ip>    手动指定公网 IP，默认自动获取"
     echo -e "  --upgrade-script               迁移已有脚本到本仓库，保留节点、密钥与服务配置"
     echo -e "  -h, --help                      显示此帮助界面\n"
@@ -187,7 +187,7 @@ stage_scripts() {
         [[ ${actual%% *} == "$verifier_sha256" ]] || return 1
         python3 -I "$checker" "$tmpsh" "$script_version" "$stage" || return 1
     fi
-    for script_file in src/release.py src/download.sh src/init.sh src/core.sh src/subscription.py src/config_json.py src/hy2_hopping.py sing-box.sh; do
+    for script_file in src/release.py src/upgrade.py src/download.sh src/init.sh src/core.sh src/subscription.py src/config_json.py src/hy2_hopping.py sing-box.sh; do
         [[ -f $stage/$script_file ]] || return 1
     done
     for script_file in "$stage"/*.sh "$stage"/src/*.sh; do
@@ -325,13 +325,16 @@ main() {
         install_pkg wget tar bash python3 ca-certificates openssl
         [[ -f $is_pkg_ok ]] || exit_and_del_tmpdir
         stage_scripts || { msg err "脚本下载或校验失败，现有安装未修改"; exit_and_del_tmpdir; }
-        script_backup=$(python3 -I "$tmpdir/staged/src/release.py" switch "$tmpdir/staged" "$is_sh_dir") || exit_and_del_tmpdir
-        msg ok "脚本迁移完成，节点与服务配置已保留。备份: $script_backup"
-        if [[ $subscription_auto == 1 ]]; then
+        script_backup=$(python3 -I -B "$tmpdir/staged/src/release.py" switch "$tmpdir/staged" "$is_sh_dir") || exit_and_del_tmpdir
+        msg ok "脚本升级及健康检查完成，旧脚本备份 $script_backup"
+        # Never run setup on an existing installation's active or disabled subscription.
+        if [[ $subscription_auto == 1 && ! -e $is_core_dir/subscription/settings.json ]]; then
             "$is_sh_bin" sub setup ${subscription_address:+"$subscription_address"} || {
                 warn "脚本迁移完成，现有节点已保留，但 HTTPS 订阅未启用，请使用 sb sub setup 重试"
                 exit_and_del_tmpdir
             }
+        elif [[ $subscription_address ]]; then
+            warn "已保留原订阅地址。如需主动改址，请单独运行 sb sub setup。"
         fi
         exit_and_del_tmpdir ok
     fi

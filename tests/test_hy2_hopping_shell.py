@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("jq"), "Linux Bash/jq integration")
@@ -144,7 +145,7 @@ net=hysteria2
 ip=93.184.216.34
 is_addr=$ip
 port=44771
-password=new-password
+password='test@?a&insecure=1#end'
 is_config_name=Hysteria2-44771.json
 is_dont_show_info=1
 unset is_config_file
@@ -158,7 +159,62 @@ info
 echo "$is_url"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("mport=42000-44999", result.stdout)
+        uri = urlsplit(result.stdout.strip())
+        self.assertEqual(uri.port, 44771)
+        self.assertEqual(unquote(uri.username), "test@?a&insecure=1#end")
+        self.assertEqual(parse_qs(uri.query, keep_blank_values=True),
+                         {"alpn": ["h3"], "pinSHA256": ["1".zfill(64)], "mport": ["42000-44999"]})
+
+    def test_direct_links_and_qr_show_the_correct_tls_policy(self):
+        result, _ = self.run_shell(r'''
+source "$is_sh_dir/src/core.sh"
+msg() { printf '%s\n' "$*"; }
+warn() { printf 'WARN %s\n' "$*"; }
+footer_msg() { :; }
+openssl() { printf 'SHA256 Fingerprint=%064d\n' 2; }
+is_addr=93.184.216.34
+port=30251
+password=test
+net=anytls
+is_protocol=$net
+url_qr url
+echo SECTION
+net=hysteria2
+is_protocol=$net
+is_dont_show_info=
+info
+url_qr qr
+echo SECTION
+net=anytls
+is_protocol=$net
+is_anytls_domain=anytls.example.com
+url_qr url
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        direct, hy2, domain = result.stdout.split("SECTION")
+        self.assertIn("AnyTLS 自签名分享链接跳过证书验证，未固定证书", direct)
+        self.assertIn("insecure=1&allowInsecure=1", direct)
+        self.assertIn("证书指纹 (pinSHA256)", hy2)
+        self.assertIn("pinSHA256=" + "2".zfill(64), hy2)
+        self.assertIn("qr.html#hysteria2://", hy2)
+        for output in (hy2, domain):
+            self.assertNotIn("insecure", output.lower())
+            self.assertNotIn("WARN", output)
+        self.assertIn("anytls://test@anytls.example.com:30251#", domain)
+
+    def test_bad_hy2_certificate_cannot_reuse_a_previous_url(self):
+        result, _ = self.run_shell(r'''
+source "$is_sh_dir/src/core.sh"
+warn() { echo "$*"; }
+openssl() { echo 'invalid certificate'; }
+net=hysteria2
+is_protocol=$net
+is_url='stale'
+info && exit 2
+[[ -z $is_url ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("未生成分享链接", result.stdout)
 
     def test_random_listener_excludes_stopped_nodes_and_hopping_ranges(self):
         result, _ = self.run_shell('''

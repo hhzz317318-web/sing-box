@@ -56,8 +56,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_readme_shortcuts_use_pinned_release_and_check_before_install(self):
         upgrade, install = self.quick_commands()
-        self.assertEqual(upgrade, f"sb update sh {release.VERSION} && sb sub refresh")
-        self.assertIn(upgrade, (ROOT / "docs/subscription.md").read_text(encoding="utf8"))
+        self.assertEqual(upgrade, install[:-1] + " sb-install --upgrade-script --no-subscription)")
+        self.assertIn('bash "$f" --upgrade-script --no-subscription\n)',
+                      (ROOT / "docs/subscription.md").read_text(encoding="utf8"))
         url = f"https://raw.githubusercontent.com/hhzz317318-web/sing-box/{release.VERSION}/install.sh"
         digest = hashlib.sha256(self.files["install.sh"]).hexdigest()
         self.assertIn(url, install)
@@ -67,26 +68,37 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"),
                          "Bash quick installation")
     def test_readme_install_refuses_bad_or_failed_downloads(self):
-        _, install = self.quick_commands()
+        upgrade, install = self.quick_commands()
         # Intercept the download and execution. Only the real SHA-256 checker runs.
         fixture = r"""
 wget() { cat; return "$DOWNLOAD_EXIT"; }
-bash() { echo "RUN_INSTALLER"; [[ $# == 2 && $1 == -c ]] || return 1; printf '%s\n' "$2"; }
+bash() {
+    echo "RUN_INSTALLER"
+    [[ $1 == -c ]] || return 1
+    if [[ $UPGRADE == 1 ]]; then
+        [[ $# == 5 && $3 == sb-install && $4 == --upgrade-script && $5 == --no-subscription ]] || return 1
+    else
+        [[ $# == 2 ]] || return 1
+    fi
+    printf '%s\n' "$2"
+}
 """
         payload = self.files["install.sh"]
-        for data, code in ((payload, 0), (payload, 1), (payload + b"# modified\n", 0), (payload[:40], 0), (b"", 0)):
-            with self.subTest(size=len(data), download_exit=code):
-                result = subprocess.run(["bash", "-c", fixture + install], input=data, capture_output=True,
-                                        env=dict(os.environ, DOWNLOAD_EXIT=str(code)), timeout=10)
-                if data == payload and not code:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertTrue(result.stdout.endswith(b"RUN_INSTALLER\n" + payload))
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn(b"RUN_INSTALLER", result.stdout)
+        cases = ((payload, 0), (payload, 1), (payload + b"# modified\n", 0), (payload[:40], 0), (b"", 0))
+        for mode, command in enumerate((install, upgrade)):
+            for data, code in cases:
+                with self.subTest(upgrade=mode, size=len(data), download_exit=code):
+                    result = subprocess.run(["bash", "-c", fixture + command], input=data, capture_output=True,
+                                            env=dict(os.environ, DOWNLOAD_EXIT=str(code), UPGRADE=str(mode)), timeout=10)
+                    if data == payload and not code:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(result.stdout.endswith(b"RUN_INSTALLER\n" + payload))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn(b"RUN_INSTALLER", result.stdout)
 
     def test_modified_sources_checker_or_version_are_refused(self):
-        for name in ("src/release.py", "install.sh", "src/core.sh", "src/subscription.py"):
+        for name in ("src/release.py", "install.sh", "src/core.sh", "src/subscription.py", "src/upgrade.py"):
             original = self.files[name]
             self.files[name] += b"\n# changed\n"
             self.package()

@@ -238,9 +238,9 @@ def wait_for_mihomo_routing(port, probe):
     raise RuntimeError("Mihomo did not start routing on loopback")
 
 
-def verify_pins(sing_box, mihomo, root):
+def verify_pins(sing_box, mihomo, root, protocol):
     """Both real clients must reject a different pin for the same local TLS server."""
-    directory = root / "pin-check"
+    directory = root / ("pin-check-" + protocol)
     args, settings = fixture(directory)
     pair = run([sing_box, "generate", "tls-keypair", "tls"], os.environ.copy())
     cert = directory / "bin/tls.cer"
@@ -248,7 +248,11 @@ def verify_pins(sing_box, mihomo, root):
     for label, path in (("PRIVATE KEY", key), ("CERTIFICATE", cert)):
         start, end = "-----BEGIN " + label + "-----", "-----END " + label + "-----"
         path.write_text(pair[pair.index(start):pair.index(end) + len(end)] + "\n", encoding="ascii")
-    inbound = json.loads((args.conf_dir / "Trojan.json").read_text(encoding="utf-8"))["inbounds"][0]
+    inbound = sub.read_json(args.conf_dir / "Trojan.json")["inbounds"][0]
+    if protocol == "anytls":
+        # The regular AnyTLS fixture uses ACME. Test the self-signed variant here.
+        inbound["type"] = "anytls"
+        (args.conf_dir / "AnyTLS.json").write_text(json.dumps({"inbounds": [inbound]}), encoding="utf-8")
     inbound["tls"]["key_path"] = str(key)
     inbound.update(listen="127.0.0.1", listen_port=free_port())
     server_file = directory / "server.json"
@@ -262,7 +266,7 @@ def verify_pins(sing_box, mihomo, root):
         probe.bind(("127.0.0.1", 0))
         probe.listen()
         for kind, nodes in zip(("sing-box", "mihomo"), clients):
-            node = next(n for n in nodes if n["type"] == "trojan")
+            node = next(n for n in nodes if n["type"] == protocol)
             node["server"] = "127.0.0.1"
             for correct in (True, False):
                 port = free_port()
@@ -312,7 +316,8 @@ def verify_pins(sing_box, mihomo, root):
 
 def verify(binaries, root):
     sing_box, mihomo, caddy = binaries
-    verify_pins(sing_box, mihomo, root)
+    for protocol in ("trojan", "anytls"):
+        verify_pins(sing_box, mihomo, root, protocol)
     args, settings = fixture(root / "中文订阅 fixture")
     hy2_file = args.conf_dir / "Hysteria2.json"
     hy2_port = json.loads(hy2_file.read_text(encoding="utf-8"))["inbounds"][0]["listen_port"]
@@ -364,7 +369,7 @@ def verify(binaries, root):
     return {"sing-box": run([sing_box, "version"], environment).splitlines()[0],
             "mihomo": run([mihomo, "-v"], environment).splitlines()[0],
             "caddy": run([caddy, "version"], environment).splitlines()[0],
-            "checks": "Valid and wrong pins (sing-box and Mihomo), Hy2 hopping, public IP ACME, IPv4/IPv6 HTTPS health, CA recovery, trust/IP verification, token routes and rotation"}
+            "checks": "Valid and wrong pins for Trojan and AnyTLS (sing-box and Mihomo), Hy2 hopping, public IP ACME, IPv4/IPv6 HTTPS health, CA recovery, trust/IP verification, token routes and rotation"}
 
 
 def main():

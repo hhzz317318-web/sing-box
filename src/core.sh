@@ -69,6 +69,7 @@ info_list=(
     "用户名 (Username)"
     "跳过证书验证 (allowInsecure)"
     "拥塞控制算法 (congestion_control)"
+    "证书指纹 (pinSHA256)"
 )
 change_list=(
     "更改协议"
@@ -1397,6 +1398,16 @@ get() {
     esac
 }
 
+warn_unpinned_uri() {
+    [[ $is_insecure ]] || return 0
+    if [[ $net == anytls ]]; then
+        warn "AnyTLS 自签名分享链接跳过证书验证，未固定证书。请使用 sing-box 或 Mihomo 完整配置，或改用受信任的域名证书。"
+    else
+        warn "此自签名节点的分享链接可能跳过证书验证。优先使用支持固定证书的订阅，或在客户端核对并固定证书指纹。"
+    fi
+    openssl x509 -noout -fingerprint -sha256 -in "$is_core_dir/bin/tls.cer" 2>/dev/null || warn "无法读取节点证书指纹。"
+}
+
 # show info
 info() {
     if [[ ! $is_protocol ]]; then
@@ -1404,6 +1415,8 @@ info() {
     fi
     # is_color=$(shuf -i 41-45 -n1)
     is_color=44
+    is_insecure=
+    is_url=
     case $net in
     ws | tcp | h2 | quic | http*)
         if [[ $host ]]; then
@@ -1461,16 +1474,16 @@ info() {
         ;;
     hy*)
         is_can_change=(0 1 4)
-        is_info_show=(0 1 2 10 8 9 20)
-        # fix xray core for client use.
+        is_info_show=(0 1 2 10 8 9 22)
+        local is_sha256 is_hy2_hop_params hy2_auth
         is_sha256=$(openssl x509 -noout -fingerprint -sha256 -in "$is_core_dir/bin/tls.cer" | sed 's/.*=//;s/://g')
         [[ $is_sha256 =~ ^[a-fA-F0-9]{64}$ ]] || { warn "无法读取 Hy2 证书指纹，未生成分享链接。"; return 1; }
-        is_hy2_hop_params=
+        hy2_auth=$(printf '%s' "$password" | jq -sRr @uri) || { warn "无法编码 Hy2 密码，未生成分享链接。"; return 1; }
         if declare -F hy2_hopping_uri_params >/dev/null; then
             is_hy2_hop_params=$(hy2_hopping_uri_params "$is_config_name" "$ip" "$port")
         fi
-        is_url="$is_protocol://$password@$is_addr:$port?alpn=h3&insecure=1&allowInsecure=1&pinSHA256=$is_sha256${is_hy2_hop_params:+&$is_hy2_hop_params}#233boy-$net-$is_addr"
-        is_info_str=($is_protocol $is_addr $port $password tls h3 "true (设置, 固定证书>证书指纹(SHA-256): $is_sha256)")
+        is_url="$is_protocol://$hy2_auth@$is_addr:$port?alpn=h3&pinSHA256=$is_sha256${is_hy2_hop_params:+&$is_hy2_hop_params}#233boy-$net-$is_addr"
+        is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tls h3 "$is_sha256")
         ;;
     tuic)
         is_insecure=1
@@ -1535,10 +1548,7 @@ info() {
     if [[ $is_url ]]; then
         msg "------------- ${info_list[12]} -------------"
         msg "\e[4;${is_color}m${is_url}\e[0m"
-        [[ $is_insecure ]] && {
-            warn "此自签名节点的分享链接可能跳过证书验证。优先使用支持固定证书的订阅，或在客户端核对并固定证书指纹。"
-            openssl x509 -noout -fingerprint -sha256 -in "$is_core_dir/bin/tls.cer" 2>/dev/null || warn "无法读取节点证书指纹。"
-        }
+        warn_unpinned_uri
     fi
     if [[ $is_no_auto_tls ]]; then
         msg "------------- no-auto-tls INFO -------------"
@@ -1567,6 +1577,7 @@ url_qr() {
     is_dont_show_info=1
     info $2
     if [[ $is_url ]]; then
+        warn_unpinned_uri
         [[ $1 == 'url' ]] && {
             msg "\n------------- $is_config_name & URL 链接 -------------"
             msg "\n\e[${is_color}m${is_url}\e[0m\n"

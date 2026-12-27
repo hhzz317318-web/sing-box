@@ -12,8 +12,8 @@
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh &&
-  printf '%s  %s\n' f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348 "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
+  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script --no-subscription
 ) && sb hy2-hop setup
 ```
