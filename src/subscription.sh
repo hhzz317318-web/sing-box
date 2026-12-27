@@ -41,7 +41,7 @@ subscription_python() {
 subscription_run() {
     local sub_init=systemd
     [[ ! $is_systemd && $is_openrc ]] && sub_init=openrc
-    python3 "$is_sh_dir/src/subscription.py" \
+    python3 -B "$is_sh_dir/src/subscription.py" \
         --settings "$is_sub_settings" --conf-dir "$is_conf_dir" \
         --output-dir /var/lib/sing-box-sub/public --caddy-dir "$is_caddy_dir" \
         --caddy-binary "$is_caddy_bin" --init-system "$sub_init" "$@"
@@ -126,6 +126,7 @@ subscription_setup() {
     [[ $sub_server ]] || sub_server=$(subscription_detect_ip) || return 1
     subscription_run validate-input --server "$sub_server" --https-port "$sub_port" || return 1
 
+    echo "订阅会使用 TCP $sub_port 提供 HTTPS 下载，证书验证可能需要 TCP $is_http_port。请自行核对防火墙与安全组。" >&2
     if [[ ! $is_caddy ]]; then
         if [[ -e $is_caddy_bin || -d $is_caddy_dir ]]; then
             echo "检测到其他 Caddy 安装，请先确认其服务配置；本脚本不会覆盖现有配置。" >&2
@@ -136,7 +137,7 @@ subscription_setup() {
             echo "所需端口已占用，请先确认现有 Web 服务或使用其他 HTTPS 端口。" >&2
             return 1
         fi
-        get install-caddy
+        get install-caddy || return 1
         [[ -x $is_caddy_bin ]] || { echo "未找到可执行的 Caddy，请检查下载与安装结果。" >&2; return 1; }
         load caddy.sh
         caddy_config new
@@ -164,7 +165,8 @@ subscription() {
         echo "4) 重置访问令牌（旧链接立即失效）"
         echo "5) 关闭订阅"
         echo "6) 查看状态"
-        read -r -p "请选择 [1-6]: " sub_action
+        echo "7) 检查证书与订阅健康状态"
+        read -r -p "请选择 [1-7]: " sub_action
     fi
     case $sub_action in
     1 | setup) subscription_setup "${@:2}" ;;
@@ -173,6 +175,7 @@ subscription() {
     4 | reset-token) subscription_run reset-token ;;
     5 | disable) subscription_run disable ;;
     6 | status) subscription_run status ;;
-    *) echo "用法: sb sub [setup|urls|refresh|reset-token|disable|status]" >&2; return 1 ;;
+    7 | health) subscription_run health ;;
+    *) echo "用法: sb sub [setup|urls|refresh|reset-token|disable|status|health]" >&2; return 1 ;;
     esac
 }

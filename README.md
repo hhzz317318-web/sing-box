@@ -1,14 +1,31 @@
-# 一键升级（保留现有节点和 UFW 放行规则）
+# 一键升级至 v1.27（保留现有节点和 UFW 放行规则）
 
-已在使用本 fork 的公网 IP HTTPS 订阅时，在 VPS 的 **root 终端**复制执行下面的命令。它会先备份并升级管理脚本，成功后刷新订阅。
+已在使用本 fork 的公网 IP HTTPS 订阅时，如有直连自签名节点，请先确认 sing-box 客户端为 1.13+。然后在 VPS 的 **root 终端**复制执行下面的命令。它会先备份并升级管理脚本，成功后刷新订阅。
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script --no-subscription && sb sub refresh
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f" --upgrade-script --no-subscription
+) && sb sub refresh
 ```
 
 升级保留现有节点配置、UUID、密码、密钥、监听端口、已分配的 Hy2 跳跃范围和订阅地址。**这条命令不会改动 UFW 放行规则，也不会重载 UFW。** 已启用跳跃的节点无需再运行 `sb hy2-hop setup`。升级后可用 `sb v` 查看脚本版本。
 
-首次从原版 233boy 脚本迁移，或尚未成功开启 HTTPS 订阅时，请使用下方的完整迁移命令。
+升级后可运行 `sb sub health` 检查订阅，再在客户端更新原订阅。无需重新导入链接。若提示刷新失败，请检查节点证书，修复后运行 `sb sub refresh`。
+
+首次从原版 233boy 脚本迁移，或尚未成功开启 HTTPS 订阅时，请使用下方的完整迁移命令。手动下载安装包请看[Release 安装与升级说明](docs/subscription.md#使用-release-安装包)。
+
+## v1.27 安全增强
+
+- 安装入口和脚本包固定为 `v1.27`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
+- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端，详见[证书与下载校验说明](docs/subscription.md#v127-安全说明)。
+- 请把订阅链接当作全部节点的密码保管。链接泄露时，先用 `sb sub reset-token` 撤销旧链接，再更换已泄露的节点密码或 UUID。升级不会自动重置这些凭据。
+- 运行 `sb sub health` 可检查 Caddy、凭据文件权限、HTTPS 证书剩余时间、出口 IP 和四类订阅内容。检查只在调用时运行，不写配置、不重启服务、不输出链接或令牌。出口 IP 查询会访问 Cloudflare 或 ipify，订阅检查只连接本机。
+
+使用本 fork 的固定版本升级时，先核对仓库地址和版本。校验值只有在来源可信时才有意义。
 
 ## v1.26 脚本优化
 
@@ -41,13 +58,25 @@ UFW 未启用或缺少 `before.rules` 时只保存待应用的分配，订阅继
 请先在防火墙与安全组放行 **TCP 80、443**；命令会安装依赖、配置 sing-box 与 Caddy。首次签发证书最多等待 180 秒，节点端口按安装输出放行。
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh)
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f"
+)
 ```
 
 已有 233boy 脚本或旧版域名订阅时，使用以下命令备份并升级脚本、保留节点、切换到公网 IP HTTPS 订阅：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f" --upgrade-script
+)
 ```
 
 查看四类客户端的订阅链接：
@@ -112,11 +141,11 @@ sb sub urls
 
 # 文档
 
-安装及使用：https://233boy.com/sing-box/sing-box-script/
+本 fork 的安装和升级命令见本页顶部。原项目的通用操作可参考 [233boy 使用文档](https://233boy.com/sing-box/sing-box-script/)。
 
 # 帮助
 
-使用：`sing-box help`
+运行 `sing-box help` 查看当前版本的命令。下方保留上游 v1.0 的帮助示例。反馈问题时，请勿附上订阅链接或节点凭据。
 
 ```
 sing-box script v1.0 by 233boy

@@ -88,7 +88,7 @@ password=new-password
 is_config_name=Hysteria2-44771.json
 is_dont_show_info=1
 unset is_config_file
-openssl() { echo 'SHA256 Fingerprint=AA:BB'; }
+openssl() { printf 'SHA256 Fingerprint=%064d\\n' 1; }
 hy2_hopping_uri_params() {
     [[ $1 == Hysteria2-44771.json && $2 == 93.184.216.34 && $3 == 44771 ]] && echo mport=42000-44999
 }

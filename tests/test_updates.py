@@ -1,6 +1,7 @@
 """Exercise real staged filesystem updates with fake programs/services; no network."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -43,16 +44,28 @@ class UpdateTests(unittest.TestCase):
             self.root / "caddy/Caddyfile", self.root / "hy2-hopping/state.json")}
         self.archive = self.root / "package.tar.gz"
         self.checksum = self.root / "checksum"
+        self.metadata = self.root / "release.json"
+        for name in ("user.rules", "before.rules", "before6.rules", "user6.rules", "subscription/settings.json"):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("unchanged sentinel " + name)
+            self.node_files[path] = path.read_bytes()
 
     def tearDown(self):
         for path, data in self.node_files.items():
             self.assertEqual(path.read_bytes(), data, "Node configuration/key must not change")
 
-    def package(self, kind="core", version="new"):
+    def package(self, kind="core", version="new", tamper=False):
         if kind == "sh":
             with tarfile.open(self.archive, "w:gz") as bundle:
                 for name in ("install.sh", "sing-box.sh", "src", "LICENSE", "README.md", "docs"):
-                    bundle.add(REPO / name, arcname=name)
+                    def filtered(entry):
+                        if "__pycache__" in entry.name:
+                            return None
+                        if tamper and entry.name == "src/core.sh":
+                            entry.size -= 1
+                        return entry
+                    bundle.add(REPO / name, arcname=name, filter=filtered)
         else:
             name = "sing-box-9.99/sing-box" if kind == "core" else "caddy"
             data = program(version)
@@ -62,8 +75,14 @@ class UpdateTests(unittest.TestCase):
                 bundle.addfile(entry, io.BytesIO(data))
         self.checksum.write_text(hashlib.sha256(self.archive.read_bytes()).hexdigest() + "  code.tar.gz\n")
 
+        filename = {"sh": "code.tar.gz", "core": "sing-box-9.99-linux-amd64.tar.gz",
+                    "caddy": "caddy_9.99_linux_amd64.tar.gz"}[kind]
+        self.metadata.write_text(json.dumps({"tag_name": "v1.27" if kind == "sh" else "v9.99", "draft": False,
+            "assets": [{"name": filename, "digest": "sha256:" + hashlib.sha256(self.archive.read_bytes()).hexdigest()}]}))
+
     def run_update(self, body, **options):
-        environment = dict(os.environ, TEST_ARCHIVE=str(self.archive), TEST_CHECKSUM=str(self.checksum), **options)
+        environment = dict(os.environ, TEST_ARCHIVE=str(self.archive), TEST_CHECKSUM=str(self.checksum),
+                           TEST_METADATA=str(self.metadata), **options)
         script = '''
 is_core=sing-box
 is_core_name=sing-box
@@ -90,7 +109,12 @@ msg() { printf '%s\\n' "$*"; }
 warn() { printf '%s\\n' "$*" >&2; }
 _green() { printf '%s' "$*"; }
 download_file() { cp -- "$TEST_ARCHIVE" "$tmpfile"; }
-_wget() { cat "$TEST_CHECKSUM"; }
+_wget() {
+    if [[ $* == *.sha256 ]]; then cat "$TEST_CHECKSUM"
+    elif [[ $BAD_METADATA ]]; then echo "$BAD_METADATA"
+    else cat "$TEST_METADATA"
+    fi
+}
 sleep() { :; }
 systemctl() {
     local binary=$is_core_bin
@@ -153,7 +177,7 @@ update core v9.99
 
     def test_script_update_preserves_operator_files_and_nodes(self):
         self.package("sh")
-        result = self.run_update("update sh v9.99")
+        result = self.run_update("update sh v1.27")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "sh/src/subscription.py").read_bytes(), (REPO / "src/subscription.py").read_bytes())
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
@@ -162,14 +186,105 @@ update core v9.99
     def test_wrong_script_checksum_preserves_existing_script(self):
         self.package("sh")
         self.checksum.write_text("0" * 64)
-        result = self.run_update("update sh v9.99")
+        result = self.run_update("update sh v1.27")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
         self.assertFalse((self.root / "sh/src").exists())
 
+    def test_rejects_unverified_programs_before_execution(self):
+        for kind in ("core", "caddy"):
+            self.package(kind)
+            for mode in ("wrong", "missing", "different_name", "duplicate"):
+                metadata = json.loads(self.metadata.read_text())
+                if mode == "wrong":
+                    metadata["assets"][0]["digest"] = "sha256:" + "0" * 64
+                elif mode == "missing":
+                    metadata["assets"][0]["digest"] = None
+                elif mode == "different_name":
+                    metadata["assets"][0]["name"] += ".bak"
+                else:
+                    metadata["assets"] *= 2
+                result = self.run_update("update " + kind + " v9.99", BAD_METADATA=json.dumps(metadata))
+                self.assertNotEqual(result.returncode, 0, (mode, result.stdout))
+                self.assertNotIn("SERVICE", result.stdout)
+                self.assertIn("SHA256", result.stderr)
+            for name in ("sing-box", "caddy"):
+                self.assertEqual((self.root / "bin" / name).read_bytes(), program("old"))
+
+    def test_changed_script_is_rejected_even_with_matching_release_checksums(self):
+        self.package("sh", tamper=True)
+        result = self.run_update("update sh v1.27")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("SERVICE", result.stdout)
+        self.assertFalse((self.root / "sh/src").exists())
+
+    def test_downloaded_installer_uses_tag_and_preserves_firewall_and_nodes(self):
+        self.package("sh")
+        installer = (REPO / "install.sh").read_text(encoding="utf-8")
+        functions = installer[installer.index("stage_scripts() {"):installer.index("# get server ip")]
+        pins = "\n".join(line for line in installer.splitlines() if line.startswith(("script_version=", "verifier_sha256=")))
+        body = '''
+upgrade_script=1
+unset local_install is_core_ver is_core_file
+subscription_auto=0
+is_pkg_ok=$is_core_dir/package-ok
+tmpdir=$is_core_dir/work
+tmpsh=$tmpdir/tmpsh
+pass_args() { :; }
+install_pkg() { touch "$is_pkg_ok"; }
+_wget() {
+    echo "$*" >>"$is_core_dir/requests"
+    if [[ $* == *.sha256 ]]; then cat "$TEST_CHECKSUM"; else cp "$TEST_ARCHIVE" "$tmpsh"; fi
+}
+ufw() { touch "$is_core_dir/firewall-called"; exit 1; }
+''' + pins + "\n" + functions + installer[installer.index("exit_and_del_tmpdir() {"):installer.index("# start.")] + '\nmain --upgrade-script --no-subscription\n'
+        result = self.run_update(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / "requests").read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all("/releases/download/v1.27/code.tar.gz" in call for call in calls))
+        self.assertFalse((self.root / "firewall-called").exists())
+        self.assertEqual((self.root / "sh/src/release.py").read_bytes(), (REPO / "src/release.py").read_bytes())
+        self.assertTrue(list(self.root.glob("sh-backup-*")))
+
+    def test_default_binaries_use_pins_without_network_metadata(self):
+        result = self.run_update('''
+_wget() { echo "NETWORK" >&2; return 1; }
+for arch in amd64 arm64; do
+    asset_digest SagerNet/sing-box "$core_release" "sing-box-${core_release:1}-linux-$arch.tar.gz" || exit 2
+    asset_digest caddyserver/caddy "$caddy_release" "caddy_${caddy_release:1}_linux_$arch.tar.gz" || exit 3
+    asset_digest jqlang/jq "$jq_release" "jq-linux-$arch" || exit 4
+done
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hashes = result.stdout.splitlines()
+        self.assertEqual(len(set(hashes)), 6)
+        self.assertTrue(all(len(x) == 64 for x in hashes))
+        self.assertNotIn("NETWORK", result.stderr)
+
+    def test_invalid_jq_or_core_never_becomes_installable(self):
+        installer = (REPO / "install.sh").read_text(encoding="utf-8")
+        for kind in ("jq", "core"):
+            result = self.run_update(installer[installer.index("install_binary() ("):installer.index("# get server ip")] + '''
+tmpdir=$is_core_dir/work
+mkdir -p "$tmpdir/staged/src"
+cp "$2/src/download.sh" "$tmpdir/staged/src/"
+tmpjq=$tmpdir/tmpjq
+tmpcore=$tmpdir/tmpcore
+is_core_ok=$tmpdir/core-ok
+is_jq_ok=$tmpdir/jq-ok
+is_core_repo=SagerNet/sing-box
+unset is_core_ver
+_wget() { echo invalid >"${@: -1}"; }
+install_binary ''' + kind)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA256", result.stderr)
+            self.assertFalse((self.root / "work" / (kind + "-ok")).exists())
+
     def test_install_upgrade_preserves_existing_node_configuration(self):
         installer = (REPO / "install.sh").read_text(encoding="utf-8")
-        main = installer[installer.index("main() {"):installer.index("# start.")]
+        main = (installer[installer.index("stage_scripts() {"):installer.index("# get server ip")] +
+                installer[installer.index("exit_and_del_tmpdir() {"):installer.index("# start.")])
         body = '''
 upgrade_script=1
 local_install=1
@@ -179,7 +294,6 @@ is_pkg_ok=$is_core_dir/package-ok
 tmpdir=$is_core_dir/work
 pass_args() { :; }
 install_pkg() { touch "$is_pkg_ok"; }
-exit_and_del_tmpdir() { [[ $1 == ok ]] && exit 0; exit 1; }
 cd "$2" || exit 1
 ''' + main + '\nmain --upgrade-script --no-subscription\n'
         result = self.run_update(body)

@@ -6,10 +6,16 @@
 
 ## 升级与启用
 
-已经安装本 fork 时，先升级脚本，再为已有 Hy2 启用跳跃。升级保留节点和订阅设置；`setup` 会写入 NAT 规则并在 UFW 已启用时重载，已开启的本机订阅随后刷新：
+以下命令仅用于升级并首次启用跳跃。已启用跳跃时使用 README 顶部的升级命令即可。使用直连自签名节点的 sing-box 客户端请先升级至 1.13+。升级保留节点和订阅设置；`setup` 会写入 NAT 规则并在 UFW 已启用时重载，已开启的本机订阅随后刷新：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script --no-subscription && sb hy2-hop setup
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f" --upgrade-script --no-subscription
+) && sb hy2-hop setup
 ```
 
 升级本身不会自动为旧节点开启跳跃。新建 Hy2 节点会自动尝试配置跳跃。用户仍须自行配置目标 UDP 监听端口的 UFW 入站放行；脚本不会增加、删除或调整 UFW 放行清单，不执行 `ufw allow/deny/enable/disable`。云安全组或上游防火墙若过滤外部范围，需要由用户允许该 UDP 范围到达 VPS。

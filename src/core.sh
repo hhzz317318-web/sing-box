@@ -1095,7 +1095,7 @@ add() {
 
     # install caddy
     if [[ $is_install_caddy ]]; then
-        get install-caddy
+        get install-caddy || return 1
     fi
 
     # create json
@@ -1341,7 +1341,7 @@ get() {
     install-caddy)
         _green "\n安装 Caddy 实现自动配置 TLS.\n"
         load download.sh
-        download caddy || return 1
+        download caddy "$caddy_release" || return 1
         load systemd.sh
         install_service caddy &>/dev/null
         is_caddy=1
@@ -1457,7 +1457,8 @@ info() {
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 8 9 20)
         # fix xray core for client use.
-        is_sha256=$(openssl x509 -noout -fingerprint -sha256 -in $is_core_dir/bin/tls.cer | sed 's/.*=//;s/://g')
+        is_sha256=$(openssl x509 -noout -fingerprint -sha256 -in "$is_core_dir/bin/tls.cer" | sed 's/.*=//;s/://g')
+        [[ $is_sha256 =~ ^[a-fA-F0-9]{64}$ ]] || { warn "无法读取 Hy2 证书指纹，未生成分享链接。"; return 1; }
         is_hy2_hop_params=
         if declare -F hy2_hopping_uri_params >/dev/null; then
             is_hy2_hop_params=$(hy2_hopping_uri_params "$is_config_name" "$ip" "$port")
@@ -1529,7 +1530,8 @@ info() {
         msg "------------- ${info_list[12]} -------------"
         msg "\e[4;${is_color}m${is_url}\e[0m"
         [[ $is_insecure ]] && {
-            warn "某些客户端如(V2rayN 等)导入URL需手动将: 跳过证书验证(allowInsecure) 设置为 true, 或打开: 允许不安全的连接"
+            warn "此自签名节点的分享链接可能跳过证书验证。优先使用支持固定证书的订阅，或在客户端核对并固定证书指纹。"
+            openssl x509 -noout -fingerprint -sha256 -in "$is_core_dir/bin/tls.cer" 2>/dev/null || warn "无法读取节点证书指纹。"
         }
     fi
     if [[ $is_no_auto_tls ]]; then

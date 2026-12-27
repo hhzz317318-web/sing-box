@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from fixtures import fixture, PASSWORD, PRIVATE_SENTINEL, PUBLIC_KEY, PUBLIC_IP
+from fixtures import fixture, PASSWORD, PRIVATE_SENTINEL, PUBLIC_KEY, PUBLIC_IP, TEST_CERTS
 
 spec = importlib.util.spec_from_file_location("subscription", Path(__file__).parents[1] / "src" / "subscription.py")
 sub = importlib.util.module_from_spec(spec)
@@ -33,6 +33,114 @@ class SubscriptionTests(unittest.TestCase):
         self.tls_check = patch.object(sub, "wait_for_https")
         self.mock_tls = self.tls_check.start()
         self.addCleanup(self.tls_check.stop)
+
+    def publish_private_fixture(self):
+        sub.atomic_write(self.args.settings, json.dumps(self.settings))
+        site = self.args.caddy_dir / "sites" / "sing-box-subscription.conf"
+        sub.atomic_write(site, sub.caddy_site(self.args, self.settings))
+        sub.write_outputs(self.args, self.settings, *sub.render(self.args, self.settings))
+        return site
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix file modes")
+    def test_health_flags_readable_credentials_without_changing_permissions(self):
+        site = self.publish_private_fixture()
+        self.assertTrue(sub.credential_permissions_ok(self.args, self.settings))
+        for path in (self.args.settings, site, *self.args.output_dir.iterdir()):
+            path.chmod(0o644)
+            self.assertFalse(sub.credential_permissions_ok(self.args, self.settings))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            path.chmod(0o600)
+        with patch.object(sub, "output_access", return_value=site.stat().st_gid):
+            site.chmod(0o640)
+            self.assertTrue(sub.credential_permissions_ok(self.args, self.settings))
+            self.args.settings.chmod(0o640)
+            self.assertFalse(sub.credential_permissions_ok(self.args, self.settings))
+
+    def test_credential_warning_uses_stderr_without_repeating_links(self):
+        with patch.object(sys, "stderr", new_callable=StringIO) as warning, redirect_stdout(StringIO()) as links:
+            sub.print_urls(self.settings)
+        self.assertEqual(links.getvalue().count(self.settings["token"]), 4)
+        self.assertIn("UUID", warning.getvalue())
+        self.assertNotIn(self.settings["token"], warning.getvalue())
+
+    def test_health_is_read_only_and_redacts_token_and_address(self):
+        self.publish_private_fixture()
+        before = {p: p.read_bytes() for p in Path(self.temp.name).rglob("*") if p.is_file()}
+        argv = ["subscription", "--settings", str(self.args.settings), "--conf-dir", str(self.args.conf_dir),
+                "--caddy-dir", str(self.args.caddy_dir), "--output-dir", str(self.args.output_dir), "health"]
+        with patch.object(sys, "argv", argv), patch.object(sub, "locked", side_effect=AssertionError), \
+                patch.object(sub, "service_active", return_value=True), \
+                patch.object(sub, "observed_ip", return_value=PUBLIC_IP), \
+                patch.object(sub, "check_routes", return_value=(sub.time.time() + 48 * 3600, 4)), \
+                patch.object(sub, "create_subscription_context", return_value=Mock()), \
+                redirect_stdout(StringIO()) as output:
+            self.assertEqual(sub.main(), 0)
+        self.assertIn("4/4", output.getvalue())
+        for sensitive in (PUBLIC_IP, self.settings["token"], PASSWORD, "/sub/"):
+            self.assertNotIn(sensitive, output.getvalue())
+        self.assertEqual(before, {p: p.read_bytes() for p in Path(self.temp.name).rglob("*") if p.is_file()})
+
+    def test_health_does_not_accept_a_stale_export_after_certificate_change(self):
+        self.publish_private_fixture()
+        original = {p: p.read_bytes() for p in self.args.output_dir.iterdir()}
+        for pem in (TEST_CERTS[1][0], "broken"):
+            (self.args.conf_dir.parent / "bin/tls.cer").write_text(pem, encoding="ascii")
+            with patch.object(sub, "service_active", return_value=True), \
+                    patch.object(sub, "observed_ip", return_value=PUBLIC_IP), \
+                    patch.object(sub, "check_routes", return_value=(sub.time.time() + 48 * 3600, 4)), \
+                    patch.object(sub, "create_subscription_context", return_value=Mock()), \
+                    redirect_stdout(StringIO()) as output:
+                self.assertEqual(sub.health(self.args, self.settings), 1)
+            self.assertIn("sb sub refresh", output.getvalue())
+            self.assertEqual(original, {p: p.read_bytes() for p in self.args.output_dir.iterdir()})
+
+    def test_failed_token_reset_does_not_report_success_or_disclose_token(self):
+        self.args.settings.write_text(json.dumps(self.settings))
+        (self.args.conf_dir.parent / "bin/tls.cer").write_text("broken", encoding="ascii")
+        argv = ["subscription", "--settings", str(self.args.settings), "--conf-dir", str(self.args.conf_dir),
+                "--caddy-dir", str(self.args.caddy_dir), "--output-dir", str(self.args.output_dir), "reset-token"]
+        with patch.object(sys, "argv", argv), patch.object(sub, "require_caddy_version"), \
+                patch.object(sys, "stderr", new_callable=StringIO) as stderr:
+            self.assertEqual(sub.main(), 1)
+        self.assertEqual(json.loads(self.args.settings.read_text()), self.settings)
+        self.assertIn("sb sub disable", stderr.getvalue())
+        self.assertNotIn(self.settings["token"], stderr.getvalue())
+
+    def test_health_reports_unavailable_or_expiring_certificates_and_other_failures(self):
+        self.publish_private_fixture()
+        for active, observed, hours, count in ((True, PUBLIC_IP, 23, 4), (True, PUBLIC_IP, None, 0),
+                                                (False, PUBLIC_IP, 48, 4), (True, PUBLIC_IP, 48, 3),
+                                                (True, "1.1.1.1", 48, 4), (True, None, 48, 4)):
+            expiry = sub.time.time() + hours * 3600 if hours else None
+            with self.subTest(active=active, observed=observed, hours=hours, count=count), \
+                    patch.object(sub, "service_active", return_value=active), \
+                    patch.object(sub, "observed_ip", return_value=observed), \
+                    patch.object(sub, "check_routes", return_value=(expiry, count)), \
+                    patch.object(sub, "create_subscription_context", return_value=Mock()), \
+                    redirect_stdout(StringIO()) as output:
+                self.assertEqual(sub.health(self.args, self.settings), 1)
+                self.assertNotIn(self.settings["token"], output.getvalue())
+
+    def test_disabled_health_makes_no_requests(self):
+        with patch.object(sub, "service_active", side_effect=AssertionError), \
+                patch.object(sub, "observed_ip", side_effect=AssertionError), \
+                patch.object(sub, "check_routes", side_effect=AssertionError), redirect_stdout(StringIO()):
+            self.assertEqual(sub.health(self.args, dict(self.settings, enabled=False)), 1)
+
+    def test_health_checks_correct_ip_family_without_token(self):
+        for server, family in ((PUBLIC_IP, "-4"), ("2606:4700:4700::1111", "-6")):
+            with patch.object(sub.subprocess, "run", return_value=Mock(stdout=("ip=" + server).encode())) as run:
+                self.assertEqual(sub.observed_ip(server), server)
+                args = run.call_args.args[0]
+                self.assertIn(family, args)
+                self.assertIn("--no-proxy", args)
+                self.assertNotIn(self.settings["token"], str(args))
+
+    def test_health_refuses_an_insecure_context(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        with self.assertRaises(sub.SubscriptionError):
+            sub.check_routes(self.args, self.settings, context)
 
     def test_all_protocols_and_client_counts(self):
         outputs, report = sub.render(self.args, self.settings)
@@ -71,10 +179,8 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_self_signed_hysteria_fingerprint_is_preserved(self):
         certificate = self.args.conf_dir.parent / "bin" / "tls.cer"
-        certificate.parent.mkdir()
-        certificate.write_text("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n", encoding="ascii")
         outputs, _ = sub.render(self.args, self.settings)
-        expected = hashlib.sha256(bytes((1, 2, 3))).hexdigest()
+        expected = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
         link = next(x for x in base64.b64decode(outputs["v2rayn.txt"]).decode().splitlines() if x.startswith("hysteria2://"))
         self.assertEqual(parse_qs(urlsplit(link).query)["pinSHA256"], [expected])
         self.assertNotIn("_certificate_sha256", outputs["sing-box.json"])
@@ -83,7 +189,6 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_shared_fingerprint_is_read_once_per_refresh_and_tracks_rotation(self):
         certificate = self.args.conf_dir.parent / "bin" / "tls.cer"
-        certificate.parent.mkdir()
         path = self.args.conf_dir / "Hysteria2.json"
         document = sub.read_json(path)
         document["inbounds"][0]["users"].append({"password": "another-user"})
@@ -97,14 +202,34 @@ class SubscriptionTests(unittest.TestCase):
             return original_read(file, *args, **kwargs)
 
         with patch.object(Path, "read_text", count_reads):
-            for count, raw in enumerate((b"first", b"rotated"), 1):
-                certificate.write_text(ssl.DER_cert_to_PEM_cert(raw), encoding="ascii")
+            for count, (pem, spki) in enumerate(TEST_CERTS, 1):
+                raw = ssl.PEM_cert_to_DER_cert(pem)
+                certificate.write_text(pem, encoding="ascii")
                 outputs, _ = sub.render(self.args, self.settings)
                 self.assertEqual(len(reads), count)
                 expected = hashlib.sha256(raw).hexdigest()
                 proxies = json.loads(outputs["mihomo.yaml"])["proxies"]
-                shared = [p for p in proxies if p["type"] in ("hysteria2", "trojan") and p.get("skip-cert-verify")]
+                shared = [p for p in proxies if p["type"] in ("hysteria2", "trojan")]
                 self.assertEqual([p["fingerprint"] for p in shared], [expected] * 3)
+                self.assertFalse(any(p["skip-cert-verify"] for p in shared))
+                nodes = json.loads(outputs["sing-box.json"])["outbounds"]
+                pinned = [n["tls"] for n in nodes if n["type"] in ("hysteria2", "trojan", "tuic")]
+                self.assertEqual([t["certificate_public_key_sha256"] for t in pinned], [[spki]] * 4)
+                self.assertFalse(any(t.get("insecure") for t in pinned))
+                self.assertNotIn("_spki_sha256", outputs["sing-box.json"])
+                self.assertNotIn("certificate_public_key_sha256", next(n["tls"] for n in nodes if n["type"] == "anytls"))
+
+    def test_missing_or_corrupt_node_certificate_keeps_published_files(self):
+        sub.write_outputs(self.args, self.settings, *sub.render(self.args, self.settings))
+        before = {p: p.read_bytes() for p in self.args.output_dir.iterdir()}
+        cert = self.args.conf_dir.parent / "bin/tls.cer"
+        cert.unlink()
+        for bad in (None, "not PEM", "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"):
+            if bad:
+                cert.write_text(bad, encoding="ascii")
+            with self.assertRaises(sub.CertificateError):
+                sub.write_outputs(self.args, self.settings, *sub.render(self.args, self.settings))
+            self.assertEqual(before, {p: p.read_bytes() for p in self.args.output_dir.iterdir()})
 
     def test_caddy_uses_public_port_and_trusted_tls(self):
         outputs, _ = sub.render(self.args, self.settings)
@@ -204,7 +329,8 @@ class SubscriptionTests(unittest.TestCase):
             "file": "Hysteria2.json", "index": 0, "port": listen,
             "start": 42000, "end": 44999, "enabled": True}}}
         state_path.write_text(json.dumps(state))
-        outputs, _ = sub.render(self.args, self.settings)
+        outputs, report = sub.render(self.args, self.settings)
+        self.assertIn("3000", " ".join(report["warnings"]))
         node = next(n for n in json.loads(outputs["sing-box.json"])["outbounds"] if n["type"] == "hysteria2")
         self.assertEqual(node["server_port"], listen)
         self.assertEqual(node["server_ports"], ["42000:44999"])
@@ -221,7 +347,8 @@ class SubscriptionTests(unittest.TestCase):
 
         state["applied"] = False
         state_path.write_text(json.dumps(state))
-        pending, _ = sub.render(self.args, self.settings)
+        pending, report = sub.render(self.args, self.settings)
+        self.assertNotIn("3000", " ".join(report["warnings"]))
         self.assertNotIn("server_ports", pending["sing-box.json"])
         self.assertNotIn("mport=", base64.b64decode(pending["v2rayn.txt"]).decode())
 

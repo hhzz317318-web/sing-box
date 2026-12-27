@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import hy2_hopping as hop
+import subscription as sub
 
 
 def run(command, text=None):
@@ -163,10 +164,13 @@ def verify(binary, directory):
         run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
              "-keyout", directory / "tls.key", "-out", directory / "tls.crt", "-subj", "/CN=hy2.test",
              "-addext", "subjectAltName=DNS:hy2.test"])
+        (directory / "bin").mkdir()
+        certificate = directory / "bin/tls.cer"
+        certificate.write_bytes((directory / "tls.crt").read_bytes())
         password = "isolated-test-password"
         inbound = {"type": "hysteria2", "tag": "existing-hy2", "listen": "0.0.0.0", "listen_port": 30251,
                    "users": [{"password": password}], "tls": {"enabled": True,
-                   "certificate_path": str(directory / "tls.crt"), "key_path": str(directory / "tls.key")}}
+                   "certificate_path": str(certificate), "key_path": str(directory / "tls.key")}}
         node = conf / "Hysteria2-30251.json"
         node.write_text(json.dumps({"inbounds": [inbound]}))
         original_node, original_key = node.read_bytes(), (directory / "tls.key").read_bytes()
@@ -201,12 +205,14 @@ def verify(binary, directory):
         server_config.write_text(json.dumps({"log": {"disabled": True}, "inbounds": [inbound],
                                             "outbounds": [{"type": "direct", "tag": "direct"}]}))
         (directory / "peer.json").write_text(json.dumps({"echo_port": echo.server_address[1]}))
+        outputs, _ = sub.render(args, {"server": "10.233.0.1"})
+        outbound = next(n for n in json.loads(outputs["sing-box.json"])["outbounds"] if n["type"] == "hysteria2")
+        assert outbound["tls"]["certificate_public_key_sha256"] and not outbound["tls"].get("insecure")
+        assert outbound["server_ports"] == [str(allocation["start"]) + ":" + str(allocation["end"])]
+        outbound["hop_interval"] = "5s"  # Observe multiple ports within the short integration test.
         (directory / "client.json").write_text(json.dumps({"log": {"disabled": True},
             "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 10880}],
-            "outbounds": [{"type": "hysteria2", "tag": "hy2", "server": "10.233.0.1", "server_port": 30251,
-                           "server_ports": [str(allocation["start"]) + ":" + str(allocation["end"])],
-                           "hop_interval": "5s", "password": password, "tls": {"enabled": True,
-                           "server_name": "hy2.test", "certificate_path": str(directory / "tls.crt")}}]}))
+            "outbounds": [outbound]}))
         capture = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
         capture.bind(("hy2-s", 0))
         capture.settimeout(0.25)
@@ -256,7 +262,7 @@ def verify(binary, directory):
         assert before.read_text() == original_before
         assert run(["iptables", "-S", "INPUT"]) == original_filter
         print(json.dumps({"result": "passed", "range_size": 3000, "observed_external_udp_ports": sorted(incoming),
-                          "unchanged_input_rules": 10, "unchanged_existing_node_and_key": True,
+                          "exported_spki_pin": True, "unchanged_input_rules": 10, "unchanged_existing_node_and_key": True,
                           "noflush_reload_deduplicated": True, "inactive_ufw_disable_clears_nat": True,
                           "peer": json.loads(output.strip()), "isolation": "two disposable network namespaces"}))
     finally:

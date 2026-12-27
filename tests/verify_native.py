@@ -46,9 +46,8 @@ def download_tools(directory):
         with urlopen(asset["browser_download_url"], timeout=120) as response, archive.open("wb") as stream:
             shutil.copyfileobj(response, stream)
         digest = asset.get("digest") or ""
-        if digest.startswith("sha256:"):
-            if hashlib.sha256(archive.read_bytes()).hexdigest() != digest.split(":", 1)[1]:
-                raise RuntimeError("Official asset digest mismatch")
+        if digest != "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest():
+            raise RuntimeError("Missing or mismatched official asset digest")
         if filename.endswith(".tar.gz"):
             with tarfile.open(archive) as bundle:
                 bundle.extractall(target, filter="data")
@@ -162,7 +161,7 @@ def running_caddy(binary, directory, site, settings, environment):
                     return response.status, response.read(), response.headers
                 finally:
                     connection.close()
-            yield get
+            yield get, local_settings, context
         finally:
             process.terminate()
             try:
@@ -172,8 +171,148 @@ def running_caddy(binary, directory, site, settings, environment):
                 process.wait()
 
 
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@contextlib.contextmanager
+def local_core(command, port, folder, log=subprocess.DEVNULL):
+    process = subprocess.Popen([str(value) for value in command], cwd=folder,
+                               stdout=log, stderr=subprocess.STDOUT,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                raise RuntimeError("Local test core exited before accepting connections")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("Local test core did not start")
+        yield
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def send_socks_request(client, target):
+    client.sendall(b"\x05\x01\x00")
+    with client.makefile("rb") as reader:
+        if reader.read(2) != b"\x05\x00":
+            raise ConnectionError("SOCKS5 negotiation failed")
+        client.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + target.getsockname()[1].to_bytes(2, "big"))
+        response = reader.read(4)
+        if len(response) != 4 or response[:2] != b"\x05\x00":
+            raise ConnectionError("SOCKS5 CONNECT failed")
+        size = {1: 4, 4: 16}[response[3]]
+        if len(reader.read(size + 2)) != size + 2:
+            raise ConnectionError("Truncated SOCKS5 response")
+    client.sendall(b"test")
+
+
+def wait_for_mihomo_routing(port, probe):
+    # Mihomo starts its SOCKS listener before it starts routing. Only the
+    # dedicated probe port is DIRECT. Both TLS tests always use another port.
+    probe.settimeout(0.2)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2) as client:
+                send_socks_request(client, probe)
+                peer, _ = probe.accept()
+                with peer:
+                    peer.settimeout(0.2)
+                    with peer.makefile("rb") as upstream:
+                        if upstream.read(4) == b"test":
+                            return
+        except (ConnectionError, socket.timeout):
+            time.sleep(0.05)
+    raise RuntimeError("Mihomo did not start routing on loopback")
+
+
+def verify_pins(sing_box, mihomo, root):
+    """Both real clients must reject a different pin for the same local TLS server."""
+    directory = root / "pin-check"
+    args, settings = fixture(directory)
+    pair = run([sing_box, "generate", "tls-keypair", "tls"], os.environ.copy())
+    cert = directory / "bin/tls.cer"
+    key = directory / "bin/tls.key"
+    for label, path in (("PRIVATE KEY", key), ("CERTIFICATE", cert)):
+        start, end = "-----BEGIN " + label + "-----", "-----END " + label + "-----"
+        path.write_text(pair[pair.index(start):pair.index(end) + len(end)] + "\n", encoding="ascii")
+    inbound = json.loads((args.conf_dir / "Trojan.json").read_text(encoding="utf-8"))["inbounds"][0]
+    inbound["tls"]["key_path"] = str(key)
+    inbound.update(listen="127.0.0.1", listen_port=free_port())
+    server_file = directory / "server.json"
+    server_file.write_text(json.dumps({"inbounds": [inbound], "outbounds": [{"type": "direct"}]}))
+    outputs, _ = sub.render(args, settings)
+    clients = (json.loads(outputs["sing-box.json"])["outbounds"], json.loads(outputs["mihomo.yaml"])["proxies"])
+    server_log = directory / "server.log"
+    server_command = [sing_box, "run", "-c", server_file]
+    with server_log.open("wb") as log, socket.socket() as probe, \
+            local_core(server_command, inbound["listen_port"], directory, log):
+        probe.bind(("127.0.0.1", 0))
+        probe.listen()
+        for kind, nodes in zip(("sing-box", "mihomo"), clients):
+            node = next(n for n in nodes if n["type"] == "trojan")
+            node["server"] = "127.0.0.1"
+            for correct in (True, False):
+                port = free_port()
+                profile = directory / "client.json"
+                if kind == "sing-box":
+                    node["server_port"] = inbound["listen_port"]
+                    if not correct:
+                        node["tls"]["certificate_public_key_sha256"] = ["A" * 43 + "="]
+                    config = {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": port}],
+                              "outbounds": [node]}
+                    command = [sing_box, "run", "-c", profile]
+                else:
+                    node["port"] = inbound["listen_port"]
+                    if not correct:
+                        node["fingerprint"] = "0" * 64
+                    config = {"socks-port": port, "allow-lan": False, "mode": "rule", "proxies": [node],
+                              "rules": [f"DST-PORT,{probe.getsockname()[1]},DIRECT", "MATCH," + node["name"]]}
+                    command = [mihomo, "-d", directory, "-f", profile]
+                profile.write_text(json.dumps(config))
+                rejected = server_log.read_bytes().count(b"tls: bad certificate")
+                with local_core(command, port, directory), socket.socket() as target:
+                    if kind == "mihomo":
+                        wait_for_mihomo_routing(port, probe)
+                    target.bind(("127.0.0.1", 0))
+                    target.listen()
+                    target.settimeout(4 if correct else 1.5)
+                    with socket.create_connection(("127.0.0.1", port), timeout=4) as client:
+                        try:
+                            send_socks_request(client, target)
+                        except ConnectionError:
+                            assert not correct, kind + " closed SOCKS5 connection"
+                        try:
+                            peer, _ = target.accept()
+                        except socket.timeout:
+                            assert not correct, kind + " rejected valid pin"
+                        else:
+                            with peer:
+                                assert correct, kind + " accepted wrong pin"
+                                peer.settimeout(2)
+                                with peer.makefile("rb") as upstream:
+                                    assert upstream.read(4) == b"test"
+                if not correct:
+                    # A timeout alone could be a startup or routing failure.
+                    assert server_log.read_bytes().count(b"tls: bad certificate") > rejected, (
+                        kind + " did not reject the server certificate")
+
+
 def verify(binaries, root):
     sing_box, mihomo, caddy = binaries
+    verify_pins(sing_box, mihomo, root)
     args, settings = fixture(root / "中文订阅 fixture")
     hy2_file = args.conf_dir / "Hysteria2.json"
     hy2_port = json.loads(hy2_file.read_text(encoding="utf-8"))["inbounds"][0]["listen_port"]
@@ -196,7 +335,16 @@ def verify(binaries, root):
     assert any(settings["server"] in policy.get("subjects", []) and any(
         issuer.get("module") == "acme" and issuer.get("profile") == "shortlived"
         and issuer.get("ca") == sub.ACME_DIRECTORY for issuer in policy.get("issuers", [])) for policy in policies)
-    with running_caddy(caddy, root, sub.caddy_site(args, settings), settings, environment) as get:
+    with running_caddy(caddy, root, sub.caddy_site(args, settings), settings, environment) as (get, local, context):
+        expiry, valid = sub.check_routes(args, local, context)
+        assert expiry > time.time() and valid == 4
+        assert sub.check_routes(args, dict(local, token="0" * 64), context)[1] == 0
+        assert sub.check_routes(args, dict(local, server="1.1.1.1"), context) == (None, 0)
+        assert sub.check_routes(args, local, ssl.create_default_context()) == (None, 0)
+        damaged = args.output_dir / "v2rayn.txt"
+        damaged.write_bytes(b"")
+        assert sub.check_routes(args, local, context)[1] == 3
+        damaged.write_bytes(outputs["v2rayn.txt"].encode())
         for filename in sub.FILES:
             status, content, headers = get("/sub/" + settings["token"] + "/" + filename)
             assert status == 200, (filename, status)
@@ -206,16 +354,17 @@ def verify(binaries, root):
                      "/sub/wrong/v2rayn.txt", "/sub/" + settings["token"] + "/../settings.json"):
             assert get(path)[0] == 404, path
     rotated = dict(settings, token="b" * 64)
-    with running_caddy(caddy, root, sub.caddy_site(args, rotated), rotated, environment) as get:
+    with running_caddy(caddy, root, sub.caddy_site(args, rotated), rotated, environment) as (get, _, _):
         assert get("/sub/" + settings["token"] + "/v2rayn.txt")[0] == 404
         assert get("/sub/" + rotated["token"] + "/v2rayn.txt")[0] == 200
     ipv6 = dict(settings, server="2606:4700:4700::1111")
-    with running_caddy(caddy, root, sub.caddy_site(args, ipv6), ipv6, environment) as get:
+    with running_caddy(caddy, root, sub.caddy_site(args, ipv6), ipv6, environment) as (get, local, context):
+        assert sub.check_routes(args, local, context)[1] == 4
         assert get("/sub/" + ipv6["token"] + "/v2rayn.txt")[0] == 200
     return {"sing-box": run([sing_box, "version"], environment).splitlines()[0],
             "mihomo": run([mihomo, "-v"], environment).splitlines()[0],
             "caddy": run([caddy, "version"], environment).splitlines()[0],
-            "checks": "Hy2 hopping client fields, public IP ACME policy, IPv4/IPv6 HTTPS, explicit system CA recovery, certificate trust/IP verification, token routes and rotation"}
+            "checks": "Valid and wrong pins (sing-box and Mihomo), Hy2 hopping, public IP ACME, IPv4/IPv6 HTTPS health, CA recovery, trust/IP verification, token routes and rotation"}
 
 
 def main():

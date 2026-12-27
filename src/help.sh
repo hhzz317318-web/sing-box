@@ -29,6 +29,7 @@ show_help() {
             "   sub reset-token                                 重置令牌，旧链接失效"
             "   sub disable                                     关闭订阅"
             "   sub status                                      查看订阅状态"
+            "   sub health                                      只读检查 Caddy、证书、公网 IP 与四类订阅"
             "   log                                             查看日志"
             # "   logerr                                          查看错误日志\n"
             "更改:"

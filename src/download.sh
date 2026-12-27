@@ -1,3 +1,54 @@
+# Script releases lock the default binaries for both supported Linux platforms.
+core_release=v1.14.11
+caddy_release=v2.11.9
+jq_release=jq-1.8.2
+
+# Unknown versions (explicit or discovered by sb update) must have a matching
+# GitHub asset digest. A missing, duplicate or unrelated asset is never trusted.
+asset_digest() {
+    local repo=$1 tag=$2 asset=$3
+    case "$repo/$tag/$asset" in
+    SagerNet/sing-box/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz) echo 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec ;;
+    SagerNet/sing-box/v1.14.11/sing-box-1.14.11-linux-arm64.tar.gz) echo ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182 ;;
+    caddyserver/caddy/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz) echo 5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb ;;
+    caddyserver/caddy/v2.11.9/caddy_2.11.9_linux_arm64.tar.gz) echo 5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165 ;;
+    jqlang/jq/jq-1.8.2/jq-linux-amd64) echo b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f ;;
+    jqlang/jq/jq-1.8.2/jq-linux-arm64) echo 8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309 ;;
+    *)
+        (
+            set -o pipefail
+            _wget --timeout=30 -qO- "https://api.github.com/repos/$repo/releases/tags/$tag" |
+                python3 -I -c '
+import json, re, sys
+try:
+    release = json.load(sys.stdin)
+    if release["tag_name"] != sys.argv[1] or release["draft"]:
+        sys.exit(1)
+    asset, = [a for a in release["assets"] if a["name"] == sys.argv[2]]
+    value = re.fullmatch("sha256:([0-9a-f]{64})", asset["digest"])
+    if not value:
+        sys.exit(1)
+    print(value[1])
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' "$tag" "$asset"
+        ) ;;
+    esac
+}
+
+verify_asset() {
+    local expected actual
+    expected=$(asset_digest "$1" "$2" "$3") || {
+        warn "无法取得 $3 的官方 SHA256，已停止操作。请检查网络、API 限额或版本。"
+        return 1
+    }
+    actual=$(sha256sum "$4") || return 1
+    [[ $expected =~ ^[0-9a-f]{64}$ && ${actual%% *} == "$expected" ]] || {
+        warn "$3 SHA256 校验失败，未执行下载内容。"
+        return 1
+    }
+}
+
 get_latest_version() {
     local name url
     case $1 in
@@ -6,7 +57,15 @@ get_latest_version() {
     caddy) name=Caddy; url="https://api.github.com/repos/$is_caddy_repo/releases/latest" ;;
     *) return 1 ;;
     esac
-    latest_ver=$(_wget --timeout=30 -qO- "$url" | grep tag_name | grep -E -o 'v([0-9.]+)')
+    latest_ver=$(_wget --timeout=30 -qO- "$url" | python3 -I -c '
+import json, sys
+try:
+    release = json.load(sys.stdin)
+    if not release["draft"]:
+        print(release["tag_name"])
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+') || latest_ver=
     [[ $latest_ver ]] || { warn "获取 $name 最新版本失败"; return 1; }
 }
 
@@ -95,37 +154,39 @@ download() {
     *) rm -rf -- "$tmpdir"; return 1 ;;
     esac
     tmpfile=$tmpdir/package.tar.gz
-    if ! download_file || ! download_validate_archive; then
-        warn "$name 下载包无效，现有程序与节点配置未修改"
+    if ! download_file; then
         rm -rf -- "$tmpdir"
         return 1
     fi
     if [[ $kind == sh ]]; then
-        local expected actual
-        expected=$(_wget --timeout=30 -qO- "$link.sha256" | awk '{print $1}')
-        actual=$(sha256sum "$tmpfile" | awk '{print $1}')
-        if [[ ! $expected =~ ^[a-fA-F0-9]{64}$ || $expected != "$actual" ]]; then
+        local expected actual verifier
+        verifier=${BASH_SOURCE[0]%/*}/release.py
+        expected=$(_wget --timeout=30 -qO- "$link.sha256") || expected=
+        actual=$(sha256sum "$tmpfile") || actual=
+        if [[ ! $expected =~ ^([a-fA-F0-9]{64})[[:blank:]]+\*?code\.tar\.gz$ || ${actual%% *} != "${BASH_REMATCH[1],,}" ]]; then
             warn "脚本更新包 SHA256 校验失败，未更新脚本"
-            rm -rf -- "$tmpdir"
-            return 1
+            rm -rf -- "$tmpdir"; return 1
         fi
-        while IFS= read -r member; do
-            member=${member#./}
-            case $member in install.sh | sing-box.sh | src | src/ | src/* | LICENSE | README.md | docs | docs/ | docs/*) ;;
-            *) warn "脚本包含非预期路径"; rm -rf -- "$tmpdir"; return 1 ;;
-            esac
-        done <"$tmpdir/archive.list"
-    fi
-    mkdir -p "$tmpdir/extracted" || { rm -rf -- "$tmpdir"; return 1; }
-    if [[ $kind == core ]]; then
-        tar xzf "$tmpfile" --strip-components 1 -C "$tmpdir/extracted"
+        if ! verify_asset "$is_sh_repo" "$version" code.tar.gz "$tmpfile"; then
+            rm -rf -- "$tmpdir"; return 1
+        fi
+        python3 -I "$verifier" "$tmpfile" "$version" "$tmpdir/extracted" || {
+            rm -rf -- "$tmpdir"; return 1;
+        }
     else
-        tar xzf "$tmpfile" -C "$tmpdir/extracted"
-    fi
-    if [[ $? != 0 ]]; then
-        warn "$name 解压失败，未替换现有文件"
-        rm -rf -- "$tmpdir"
-        return 1
+        local repository=$is_core_repo
+        [[ $kind == caddy ]] && repository=$is_caddy_repo
+        if ! verify_asset "$repository" "$version" "${link##*/}" "$tmpfile" || ! download_validate_archive; then
+            warn "$name 下载包无效，现有程序与节点配置未修改"
+            rm -rf -- "$tmpdir"; return 1
+        fi
+        mkdir -p "$tmpdir/extracted" || { rm -rf -- "$tmpdir"; return 1; }
+        local -a extract_args=()
+        [[ $kind == core ]] && extract_args=(--strip-components 1)
+        tar xzf "$tmpfile" "${extract_args[@]}" -C "$tmpdir/extracted" || {
+            warn "$name 解压失败，未替换现有文件"
+            rm -rf -- "$tmpdir"; return 1
+        }
     fi
     case $kind in
     core | caddy)
@@ -148,11 +209,6 @@ download() {
         fi
         ;;
     sh)
-        for script in install.sh sing-box.sh src/init.sh src/core.sh src/subscription.sh src/subscription.py; do
-            [[ -f $tmpdir/extracted/$script ]] || {
-                warn "脚本包缺少必要文件"; rm -rf -- "$tmpdir"; return 1;
-            }
-        done
         for script in "$tmpdir/extracted"/*.sh "$tmpdir/extracted"/src/*.sh; do
             bash -n "$script" || { rm -rf -- "$tmpdir"; return 1; }
         done

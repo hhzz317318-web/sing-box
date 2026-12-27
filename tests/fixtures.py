@@ -10,6 +10,30 @@ PASSWORD = "test:@/+#&?中文"
 PUBLIC_IP = "93.184.216.34"
 
 
+# Public certificates and independently computed SPKI hashes. No private keys.
+TEST_CERTS = (
+    ("""-----BEGIN CERTIFICATE-----
+MIIBGzCBw6ADAgECAgEBMAoGCCqGSM49BAMCMA4xDDAKBgNVBAMMA3RsczAeFw0y
+MDAxMDEwMDAwMDBaFw00NTAxMDEwMDAwMDBaMA4xDDAKBgNVBAMMA3RsczBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABPfIau5DYSnVzyUQKZhlaJp+qbIqBQ2T6eYU
+VgBMUePrZhXjn5xeW4I5ZCcuro34UmcKZp81pjr/ZAKwvWKK/4yjEjAQMA4GA1Ud
+EQQHMAWCA3RsczAKBggqhkjOPQQDAgNHADBEAiAxbjlIIfqh9BRcblwk825Zm/bA
+aki31BaeuURFJhQQBAIgJrJnkYFGI8dtK6wwcgxUUyDBVprZ315smnkuw0UHjMA=
+-----END CERTIFICATE-----
+""", "3g0jR1sVTaF9azc9IhexAj7D00EdeOtDltJnglFqhqY="),
+    ("""-----BEGIN CERTIFICATE-----
+MIIBHTCBw6ADAgECAgECMAoGCCqGSM49BAMCMA4xDDAKBgNVBAMMA3RsczAeFw0y
+MDAxMDEwMDAwMDBaFw00NTAxMDEwMDAwMDBaMA4xDDAKBgNVBAMMA3RsczBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABBnClZmvkn5CnVUM2gogQEOzpoqPOqrKKZTT
+QowLEfNxEatk1MihYgWqfvnT1lqFQcpgPkV+7aSFWTTVK0ZPjgKjEjAQMA4GA1Ud
+EQQHMAWCA3RsczAKBggqhkjOPQQDAgNJADBGAiEA+iS3VFtTSTTRe9TxGFtEfGEw
+KCRzdF5qLQBprLsOdr0CIQCYyGY3oS9GsErr280utWcBl96qGAgPvLuZZbfI0QH1
+mA==
+-----END CERTIFICATE-----
+""", "ECyWKtIZj/5k9f6DpRndO1ALxXnvb4ri15k3rq46d7I="),
+)
+
+
 def fixture(root):
     root = Path(root)
     args = SimpleNamespace(settings=root / "private" / "settings.json", conf_dir=root / "conf",
@@ -27,6 +51,8 @@ def fixture(root):
             document["outbounds"] = [{"type": "direct"}, {"type": "direct", "tag": "public_key_" + PUBLIC_KEY}]
         (args.conf_dir / (name + ".json")).write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
 
+    (root / "bin").mkdir(exist_ok=True)
+    (root / "bin/tls.cer").write_text(TEST_CERTS[0][0], encoding="ascii")
     tls = {"enabled": True, "server_name": "tls", "certificate_path": str(root / "bin" / "tls.cer"),
            "key_path": PRIVATE_SENTINEL}
     save("VMess-TCP", {"type": "vmess", "users": [{"uuid": UUID}]})

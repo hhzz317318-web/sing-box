@@ -19,7 +19,13 @@
 下面的命令会以 root 安装节点、依赖和 Caddy，并默认开启公网 IP HTTPS 订阅：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh)
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f"
+)
 ```
 
 不需要填写域名或 IP。检测失败或 NAT 出口特殊时，可以增加 `--subscription-address` 并在后面填写实际公网 IP。
@@ -34,7 +40,13 @@ IP 探测通过 HTTPS 查询公网地址，不会上传节点内容、密码或�
 这条命令备份并更新脚本，保留现有节点、密钥和服务配置，自动识别公网 IP 并启用 HTTPS 订阅：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f" --upgrade-script
+)
 ```
 
 备份位于 `/etc/sing-box/sh-backup-时间-随机数`。旧版域名订阅的设置只有在新 IP 证书通过校验后才完成迁移。
@@ -53,7 +65,13 @@ Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
 已经在使用公网 IP HTTPS 订阅时，以下命令只备份并升级管理脚本，保留节点配置、UUID、密码、端口、密钥、订阅令牌和 Caddy 路由。不会重建节点或重新申请订阅证书：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script --no-subscription
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f" --upgrade-script --no-subscription
+)
 sb sub refresh
 ```
 
@@ -61,19 +79,43 @@ sb sub refresh
 
 从 v1.24 起，`sb update core`、`sb update caddy` 先在临时目录验证新程序及现有配置，再替换程序并检查服务。启动失败会恢复旧程序并返回失败；现有节点配置不作修改。`sb update sh` 先验证脚本包校验值与 Bash 语法，保留本地附加文件，并显示旧版本备份路径。
 
+## v1.27 安全说明
+
+**安装与更新。** 上方命令固定下载 `v1.27/install.sh`，先在临时文件核对 SHA-256 再执行。安装器只下载同版本脚本包，校验压缩包和内置检查器，再由检查器核对版本、文件类型和执行代码的摘要。首次安装默认使用 sing-box 1.14.11、Caddy 2.11.9 和 jq 1.8.2。仅在需要下载安装时核对相应的 amd64 或 arm64 摘要，已有 jq 和通过系统包管理器安装的依赖沿用系统管理方式。
+
+- `sb update sh v1.27` 可指定脚本版本。原有 `sb update core`、`sb update sh` 和 `sb update caddy` 不指定版本时仍查询最新正式版，再按确定的标签下载。升级管理脚本不会自动替换已安装的内核或 Caddy。
+- 其他版本使用 GitHub 官方仓库该标签下的精确文件名和 SHA-256 摘要。旧版本缺少摘要、API 限流或校验不一致时会停止。请勿通过关闭 HTTPS 验证绕过检查。`-l` 和 `-f` 使用操作者提供的本地文件，请先独立核实来源。
+- 安装器中的固定摘要能检测下载文件被替换。若复制命令的页面本身被篡改，攻击者也可能替换命令中的摘要。请从可信渠道核对入口和摘要。这里没有假设每个上游都提供可独立验证的签名。
+
+**节点证书。** 直连节点沿用原有 `bin/tls.cer` 和私钥。sing-box 1.13+ 使用 `certificate_public_key_sha256` 固定公钥，Mihomo 使用 `fingerprint` 固定整张证书。REALITY、代理域名和受信任的公网证书保持原有验证方式。Hy2 分享链接带 `pinSHA256`，部分 URI 仍包含跳过常规验证的兼容参数。请确认客户端确实执行固定校验，无法确认时优先使用支持固定校验的完整配置。
+
+更换节点证书后执行 `sb sub refresh`，并更新客户端订阅。证书缺失、无效或无法提取公钥时保留上一批订阅，避免下发缺少固定值的配置。此时旧凭据未被撤销。若因节点证书异常无法重置令牌，可用 `sb sub disable` 紧急停用订阅下载。
+
+**按需检查。** 运行 `sb sub health` 或在订阅菜单选择 7。它检查 Caddy 服务状态、证书链和订阅地址，核对本机 HTTPS 返回的四份文件与磁盘内容，并按当前节点和证书在内存中重新生成订阅进行比对。剩余时间不足 24 小时会提示检查续期。命令不修改节点、令牌、跳跃范围或 UFW，不启动守护进程，也不会自动修复。
+
+Linux 下还会检查设置、IP 订阅的 Caddy 站点配置及四份导出文件的所有者与权限。设置仅允许 root 读写，站点配置和导出文件可额外授权配置的 Caddy 服务组读取。健康检查不会改动文件权限或撤销节点凭据。显示链接时会单独提示泄露风险。已启用 Hy2 跳跃的节点会在兼容性报告中提示外部 UDP 范围和单端口回退风险。
+
+公网 IP 订阅会按原地址族查询 Cloudflare 或 ipify 的出口 IP，不携带令牌。多地址或 NAT 环境下出口 IP 不同不一定表示故障。旧域名订阅跳过此项。订阅关闭、未配置、发现异常或无法完成检查时返回非零。回环校验无法证明外部安全组放行或公网续期成功。
+
 ## 使用 Release 安装包
 
-上传 `code.tar.gz` 与 `code.tar.gz.sha256` 到 VPS，校验后解压到独立目录：
+从 [v1.27 Release](https://github.com/hhzz317318-web/sing-box/releases/tag/v1.27) 获取 `code.tar.gz` 与 `code.tar.gz.sha256`，核实来源后上传到 VPS。先校验并进入独立目录，任一步失败请停止操作。
 
 ```bash
-sha256sum -c code.tar.gz.sha256
-mkdir -p sing-box-v1.24
-tar -xzf code.tar.gz -C sing-box-v1.24
-cd sing-box-v1.24
-bash install.sh -l
+sha256sum -c code.tar.gz.sha256 &&
+mkdir sing-box-v1.27 &&
+tar -xzf code.tar.gz -C sing-box-v1.27 &&
+cd sing-box-v1.27
 ```
 
-已有节点时，最后一条改为 `bash install.sh --upgrade-script -l`。
+已有 HTTPS 订阅并希望保留地址时，在解压目录执行以下命令。它沿用现有订阅设置，不重新探测公网 IP，不调整 Hy2 跳跃范围或 UFW 放行规则。
+
+```bash
+bash install.sh --upgrade-script --no-subscription -l && sb sub refresh
+```
+
+已有节点、首次开启 HTTPS 订阅时使用 `bash install.sh --upgrade-script -l`。全新安装使用 `bash install.sh -l`。
+
 本地安装指从当前目录读取脚本源码，依赖和官方内核仍可能需要联网下载。
 
 ## 日常使用
@@ -85,6 +127,7 @@ sb sub setup
 sb sub urls
 sb sub refresh
 sb sub status
+sb sub health
 sb sub reset-token
 sb sub disable
 ```
@@ -121,7 +164,13 @@ Caddy 持续运行时会自动管理续期，不需要额外的 cron 任务；�
 已有节点时，在 VPS 的 root 终端执行以下命令。它会备份并更新脚本、保留节点，然后重新配置订阅；该过程会安装依赖并可能重启 Caddy：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/hhzz317318-web/sing-box/main/install.sh) --upgrade-script
+(
+  f=$(mktemp) || exit 1
+  trap 'rm -f -- "$f"' EXIT
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
+  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  bash "$f" --upgrade-script
+)
 ```
 
 仍失败时，查看错误中的 CA 路径，并执行下面的只读检查；请保留完整输出供排查：
@@ -155,7 +204,7 @@ Direct 转发不作为节点导出；相同连接配置去重，不同凭据保�
 
 ## 安全与维护
 
-订阅 URL 含节点凭据，应按密码保管。设置、令牌和报告在 `/etc/sing-box/subscription/`，不在 Web 根目录。
+订阅 URL 含访问令牌，持有链接即可下载节点凭据，请按密码保管。设置、令牌和报告在 `/etc/sing-box/subscription/`，不在 Web 根目录。
 导出文件在 `/var/lib/sing-box-sub/public/`，默认仅 root 可读；非 root Caddy 仅获其用户组读取权限。
 只响应四个精确令牌路径，其他路径返回 404，不提供目录列表，响应使用 `Cache-Control: private, no-store`。
 服务端私钥、证书私钥和其他本机配置不会进入订阅。

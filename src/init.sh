@@ -112,7 +112,9 @@ else
 fi
 if [[ -f $is_caddy_bin && -d $is_caddy_dir && $is_caddy_service ]]; then
     is_caddy=1
-    if [[ $is_systemd ]]; then
+    # Never repair or restart services when opening the subscription menu or checking health.
+    if [[ $is_systemd && ! ( ( ${args[0]} == sub || ${args[0]} == subscription ) &&
+            ( ! ${args[1]} || ${args[1]} == health || ${args[1]} == 7 ) ) ]]; then
         [[ -f /lib/systemd/system/caddy.service && ! $(grep '\-\-adapter caddyfile' /lib/systemd/system/caddy.service) ]] && {
             load systemd.sh
             install_service caddy

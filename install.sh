@@ -45,9 +45,6 @@ is_openrc=$(type -P rc-service)
     err "此系统缺少 ${yellow}(systemctl 或 rc-service)${none}, 请安装 systemd 或确认 OpenRC 已启用."
 }
 
-# wget installed or none
-is_wget=$(type -P wget)
-
 # x64
 case $(uname -m) in
 amd64 | x86_64)
@@ -71,7 +68,9 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=hhzz317318-web/sing-box
-is_pkg="wget tar bash python3 ca-certificates"
+script_version=v1.27
+verifier_sha256=93331183c7eb86bb6cd867958ed78449f2e028be4ab4b96ba6c1198a4c862610
+is_pkg="wget tar bash python3 ca-certificates openssl"
 subscription_auto=1
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
 [[ $cmd =~ apk ]] && is_pkg="$is_pkg gcompat jq"
@@ -81,7 +80,6 @@ tmp_var_lists=(
     tmpsh
     tmpjq
     is_core_ok
-    is_sh_ok
     is_jq_ok
     is_pkg_ok
 )
@@ -128,7 +126,7 @@ show_help() {
     echo -e "  -f, --core-file <path>          自定义 $is_core_name 文件路径, e.g., -f /root/$is_core-linux-amd64.tar.gz"
     echo -e "  -l, --local-install             本地获取安装脚本, 使用当前目录"
     echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
-    echo -e "  -v, --core-version <ver>        自定义 $is_core_name 版本, e.g., -v v1.8.13"
+    echo -e "  -v, --core-version <ver>        指定带官方 SHA256 的 $is_core_name 版本，例如 -v v1.14.11"
     echo -e "  --subscription                  启用公网 IP HTTPS 订阅（默认启用，自动识别 IP）"
     echo -e "  --no-subscription               仅安装或迁移节点脚本，不配置订阅"
     echo -e "  --subscription-address <ip>    手动指定公网 IP，默认自动获取"
@@ -168,46 +166,65 @@ install_pkg() {
     fi
 }
 
-# download file
-download() {
+# This installer always uses the corresponding script release. Verify the
+# standalone checker before executing it, even when both release assets agree.
+stage_scripts() {
+    local stage="$tmpdir/staged" link expected actual checker="$tmpdir/checker.py" extra_file script_file
+    mkdir -p "$stage" || return 1
+    if [[ $local_install ]]; then
+        cp -a "$PWD/install.sh" "$PWD/sing-box.sh" "$PWD/src" "$stage/" || return 1
+        for extra_file in LICENSE README.md docs; do
+            [[ ! -e $PWD/$extra_file ]] || cp -a "$PWD/$extra_file" "$stage/" || return 1
+        done
+    else
+        link="https://github.com/$is_sh_repo/releases/download/$script_version/code.tar.gz"
+        _wget --timeout=30 -t 3 -q "$link" -O "$tmpsh" || return 1
+        expected=$(_wget --timeout=30 -qO- "$link.sha256") || return 1
+        actual=$(sha256sum "$tmpsh") || return 1
+        [[ $expected =~ ^([a-fA-F0-9]{64})[[:blank:]]+\*?code\.tar\.gz$ && ${actual%% *} == "${BASH_REMATCH[1],,}" ]] || return 1
+        tar -xOzf "$tmpsh" src/release.py >"$checker" || return 1
+        actual=$(sha256sum "$checker") || return 1
+        [[ ${actual%% *} == "$verifier_sha256" ]] || return 1
+        python3 -I "$checker" "$tmpsh" "$script_version" "$stage" || return 1
+    fi
+    for script_file in src/release.py src/download.sh src/init.sh src/core.sh src/subscription.py src/config_json.py src/hy2_hopping.py sing-box.sh; do
+        [[ -f $stage/$script_file ]] || return 1
+    done
+    for script_file in "$stage"/*.sh "$stage"/src/*.sh; do
+        bash -n "$script_file" || return 1
+    done
+}
+
+# Use only the already verified release for the binary pins and URL versions.
+install_binary() (
+    source "$tmpdir/staged/src/download.sh" || exit 1
+    local repo tag asset tmpfile destination
     case $1 in
     core)
-        [[ ! $is_core_ver ]] && is_core_ver=$(_wget -qO- "https://api.github.com/repos/${is_core_repo}/releases/latest?v=$RANDOM" | grep tag_name | grep -E -o 'v([0-9.]+)')
-        [[ $is_core_ver ]] && link="https://github.com/${is_core_repo}/releases/download/${is_core_ver}/${is_core}-${is_core_ver:1}-linux-${is_arch}.tar.gz"
-        name=$is_core_name
+        repo=$is_core_repo
+        tag=${is_core_ver:-$core_release}
+        [[ $tag =~ ^v[0-9]+(\.[0-9]+){1,2}([.-][A-Za-z0-9.-]+)?$ ]] || exit 1
+        asset="sing-box-${tag:1}-linux-$is_arch.tar.gz"
         tmpfile=$tmpcore
-        is_ok=$is_core_ok
-        ;;
-    sh)
-        link=https://github.com/${is_sh_repo}/releases/latest/download/code.tar.gz
-        name="$is_core_name 脚本"
-        tmpfile=$tmpsh
-        is_ok=$is_sh_ok
+        destination=$is_core_ok
         ;;
     jq)
-        link=https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$is_arch
-        name="jq"
+        repo=jqlang/jq
+        tag=$jq_release
+        asset="jq-linux-$is_arch"
         tmpfile=$tmpjq
-        is_ok=$is_jq_ok
+        destination=$is_jq_ok
         ;;
+    *) exit 1 ;;
     esac
-
-    [[ $link ]] && {
-        msg warn "下载 ${name} > ${link}"
-        if _wget -t 3 -q -c $link -O $tmpfile; then
-            if [[ $1 == sh ]]; then
-                local sub_expected sub_actual
-                sub_expected=$(_wget -qO- "$link.sha256" | awk '{print $1}')
-                sub_actual=$(sha256sum "$tmpfile" | awk '{print $1}')
-                if [[ ! $sub_expected =~ ^[a-fA-F0-9]{64}$ || $sub_expected != "$sub_actual" ]]; then
-                    msg err "脚本安装包 SHA256 校验失败"
-                    return 1
-                fi
-            fi
-            mv -f $tmpfile $is_ok
-        fi
-    }
-}
+    msg warn "下载 $asset"
+    _wget --timeout=45 -t 3 -q "https://github.com/$repo/releases/download/$tag/$asset" -O "$tmpfile" || exit 1
+    verify_asset "$repo" "$tag" "$asset" "$tmpfile" || exit 1
+    if [[ $1 == core ]]; then
+        download_validate_archive || exit 1
+    fi
+    mv -f -- "$tmpfile" "$destination"
+)
 
 # get server ip
 get_ip() {
@@ -215,50 +232,6 @@ get_ip() {
     [[ -z $ip ]] && export "$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
 }
 
-# check background tasks status
-check_status() {
-    # dependent pkg install fail
-    [[ ! -f $is_pkg_ok ]] && {
-        msg err "安装依赖包失败"
-        if [[ $cmd =~ apk ]]; then
-            msg err "请尝试手动安装依赖包: apk update; apk add $is_pkg"
-        else
-            msg err "请尝试手动安装依赖包: $cmd update -y; $cmd install -y $is_pkg"
-        fi
-        is_fail=1
-    }
-
-    # download file status
-    if [[ $is_wget ]]; then
-        [[ ! -f $is_core_ok ]] && {
-            msg err "下载 ${is_core_name} 失败"
-            is_fail=1
-        }
-        [[ ! -f $is_sh_ok ]] && {
-            msg err "下载 ${is_core_name} 脚本失败"
-            is_fail=1
-        }
-        [[ ! -f $is_jq_ok ]] && {
-            msg err "下载 jq 失败"
-            is_fail=1
-        }
-    else
-        [[ ! $is_fail ]] && {
-            is_wget=1
-            [[ ! $is_core_file ]] && download core &
-            [[ ! $local_install ]] && download sh &
-            [[ $jq_not_found ]] && download jq &
-            get_ip
-            wait
-            check_status
-        }
-    fi
-
-    # found fail status, remove tmp dir and exit.
-    [[ $is_fail ]] && {
-        exit_and_del_tmpdir
-    }
-}
 
 # parameters check
 pass_args() {
@@ -289,9 +262,10 @@ pass_args() {
             ;;
         -v | --core-version)
             [[ -z $2 ]] && {
-                err "($1) 缺少必需参数, 正确使用示例: [$1 v1.8.13]"
+                err "($1) 缺少必需参数, 正确使用示例: [$1 v1.14.11]"
             }
-            is_core_ver=v${2//v/}
+            is_core_ver=v${2#v}
+            [[ $is_core_ver =~ ^v[0-9]+(\.[0-9]+){1,2}([.-][A-Za-z0-9.-]+)?$ ]] || err "内核版本号无效"
             shift 2
             ;;
         -h | --help)
@@ -330,7 +304,7 @@ pass_args() {
 
 # exit and remove tmpdir
 exit_and_del_tmpdir() {
-    rm -rf $tmpdir
+    rm -rf -- "$tmpdir"
     [[ ! $1 ]] && {
         msg err "哦豁.."
         msg err "安装过程出现错误..."
@@ -338,7 +312,7 @@ exit_and_del_tmpdir() {
         echo
         exit 1
     }
-    exit
+    exit 0
 }
 
 # main
@@ -348,23 +322,9 @@ main() {
     if [[ $upgrade_script ]]; then
         [[ -d $is_sh_dir && -d $is_conf_dir && -f $is_core_bin ]] || err "未找到可迁移的现有安装"
         [[ $is_core_file || $is_core_ver ]] && err "脚本迁移不能与内核选项同时使用"
-        install_pkg wget tar bash python3 ca-certificates
+        install_pkg wget tar bash python3 ca-certificates openssl
         [[ -f $is_pkg_ok ]] || exit_and_del_tmpdir
-        mkdir -p "$tmpdir/staged"
-        if [[ $local_install ]]; then
-            cp -a "$PWD/install.sh" "$PWD/sing-box.sh" "$PWD/src" "$tmpdir/staged/" || exit_and_del_tmpdir
-            for extra_file in LICENSE README.md docs; do
-                [[ ! -e $PWD/$extra_file ]] || cp -a "$PWD/$extra_file" "$tmpdir/staged/" || exit_and_del_tmpdir
-            done
-        else
-            download sh
-            [[ -f $is_sh_ok ]] || exit_and_del_tmpdir
-            tar zxf "$is_sh_ok" -C "$tmpdir/staged" || exit_and_del_tmpdir
-        fi
-        [[ -f $tmpdir/staged/src/subscription.py && -f $tmpdir/staged/src/init.sh ]] || exit_and_del_tmpdir
-        for script_file in "$tmpdir/staged"/*.sh "$tmpdir/staged"/src/*.sh; do
-            bash -n "$script_file" || exit_and_del_tmpdir
-        done
+        stage_scripts || { msg err "脚本下载或校验失败，现有安装未修改"; exit_and_del_tmpdir; }
         script_backup="$is_core_dir/sh-backup-$(date +%Y%m%d%H%M%S)-$RANDOM"
         cp -a "$is_sh_dir" "$script_backup" || exit_and_del_tmpdir
         cp -a "$tmpdir/staged/." "$is_sh_dir/" || {
@@ -397,59 +357,38 @@ main() {
     msg warn "开始安装..."
     [[ $is_core_ver ]] && msg warn "${is_core_name} 版本: ${yellow}$is_core_ver${none}"
     [[ $proxy ]] && msg warn "使用代理: ${yellow}$proxy${none}"
-    # create tmpdir
-    mkdir -p $tmpdir
-    # if is_core_file, copy file
-    [[ $is_core_file ]] && {
-        cp -f $is_core_file $is_core_ok
-        msg warn "${yellow}${is_core_name} 文件使用 > $is_core_file${none}"
-    }
-    # local dir install sh script
-    [[ $local_install ]] && {
-        >$is_sh_ok
-        msg warn "${yellow}本地获取安装脚本 > $PWD ${none}"
-    }
-
     if [[ $is_systemd ]]; then
-        timedatectl set-ntp true &>/dev/null
-        [[ $? != 0 ]] && {
-            is_ntp_on=1
-        }
+        timedatectl set-ntp true &>/dev/null || is_ntp_on=1
     fi
 
-    # install dependent pkg
+    # Install dependencies before using the CA store, archive verifier and Python.
     if [[ $cmd =~ apk ]]; then
-        # Alpine: force install full versions to replace BusyBox applets
-        apk update &>/dev/null
-        apk add $is_pkg &>/dev/null
-        [[ $? == 0 ]] && >$is_pkg_ok
+        apk update &>/dev/null && apk add $is_pkg &>/dev/null && >"$is_pkg_ok"
     else
-        install_pkg $is_pkg &
+        install_pkg $is_pkg
     fi
-
-    # jq
-    if [[ $(type -P jq) ]]; then
-        >$is_jq_ok
+    [[ -f $is_pkg_ok ]] || { msg err "安装依赖包失败"; exit_and_del_tmpdir; }
+    stage_scripts || { msg err "脚本下载或校验失败，未安装"; exit_and_del_tmpdir; }
+    if [[ $is_core_file ]]; then
+        cp -f -- "$is_core_file" "$is_core_ok" || exit_and_del_tmpdir
     else
+        install_binary core &
+    fi
+    if ! type -P jq >/dev/null; then
         jq_not_found=1
+        install_binary jq &
     fi
-    # if wget installed. download core, sh, jq, get ip
-    [[ $is_wget ]] && {
-        [[ ! $is_core_file ]] && download core &
-        [[ ! $local_install ]] && download sh &
-        [[ $jq_not_found ]] && download jq &
-        get_ip
-    }
-
-    # waiting for background tasks is done
+    get_ip
     wait
-
-    # check background tasks status
-    check_status
+    if [[ ! -f $is_core_ok || ( $jq_not_found && ! -f $is_jq_ok ) ]]; then
+        msg err "下载或校验失败，未安装任何下载的程序"
+        exit_and_del_tmpdir
+    fi
 
     # test $is_core_file
     if [[ $is_core_file ]]; then
-        mkdir -p $tmpdir/testzip
+        ( source "$tmpdir/staged/src/download.sh" && tmpfile=$is_core_ok && download_validate_archive ) || exit_and_del_tmpdir
+        mkdir -p "$tmpdir/testzip"
         tar zxf $is_core_ok --strip-components 1 -C $tmpdir/testzip &>/dev/null
         [[ $? != 0 ]] && {
             msg err "${is_core_name} 文件无法通过测试."
@@ -468,22 +407,17 @@ main() {
     }
 
     # create sh dir...
-    mkdir -p $is_sh_dir
+    mkdir -p "$is_sh_dir" || exit_and_del_tmpdir
 
-    # copy sh file or unzip sh zip file.
-    if [[ $local_install ]]; then
-        cp -rf $PWD/* $is_sh_dir
-    else
-        tar zxf $is_sh_ok -C $is_sh_dir
-    fi
+    cp -a "$tmpdir/staged/." "$is_sh_dir/" || exit_and_del_tmpdir
 
     # create core bin dir
-    mkdir -p $is_core_dir/bin
+    mkdir -p "$is_core_dir/bin" || exit_and_del_tmpdir
     # copy core file or unzip core zip file
     if [[ $is_core_file ]]; then
-        cp -rf $tmpdir/testzip/* $is_core_dir/bin
+        cp -a "$tmpdir/testzip/." "$is_core_dir/bin/" || exit_and_del_tmpdir
     else
-        tar zxf $is_core_ok --strip-components 1 -C $is_core_dir/bin
+        tar zxf "$is_core_ok" --strip-components 1 -C "$is_core_dir/bin" || exit_and_del_tmpdir
     fi
 
     # add alias
@@ -495,7 +429,9 @@ main() {
     ln -sf $is_sh_dir/$is_core.sh ${is_sh_bin/$is_core/sb}
 
     # jq
-    [[ $jq_not_found ]] && mv -f $is_jq_ok /usr/bin/jq
+    if [[ $jq_not_found ]]; then
+        mv -f -- "$is_jq_ok" /usr/bin/jq || exit_and_del_tmpdir
+    fi
 
     # chmod
     chmod +x $is_core_bin $is_sh_bin /usr/bin/jq ${is_sh_bin/$is_core/sb}

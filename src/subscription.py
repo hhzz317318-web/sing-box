@@ -9,6 +9,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -283,20 +284,40 @@ def client_tls(args, config_path, document, inbound, mapped_host):
     return tls
 
 
-def local_certificate_fingerprint(path):
-    if not path.is_file():
-        return ""
+class CertificateError(SubscriptionError):
+    """Never replace working exports with an unpinned or incomplete refresh."""
+
+
+def certificate_pins(path):
     try:
-        der = ssl.PEM_cert_to_DER_cert(path.read_text(encoding="ascii"))
-        return hashlib.sha256(der).hexdigest()
-    except (ValueError, UnicodeError):
-        raise SubscriptionError("本机自签名证书格式无效") from None
+        pem = path.read_text(encoding="ascii").strip()
+        if pem.count("-----BEGIN CERTIFICATE-----") != 1:
+            raise ValueError()
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        if shutil.which("openssl"):
+            # Read once so both pins always describe exactly the same certificate.
+            def openssl(arguments, data):
+                return subprocess.run(["openssl", *arguments], input=data, capture_output=True,
+                                      timeout=5, check=True).stdout
+            key = openssl(["x509", "-inform", "DER", "-noout", "-pubkey"], der)
+            spki = openssl(["pkey", "-pubin", "-outform", "DER"], key)
+        else:
+            # Optional fallback for workstations without the OpenSSL CLI.
+            from cryptography import x509
+            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+            spki = x509.load_der_x509_certificate(der).public_key().public_bytes(
+                Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        if not spki:
+            raise ValueError()
+        return hashlib.sha256(der).hexdigest(), base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+    except (OSError, ImportError, ValueError, subprocess.SubprocessError):
+        raise CertificateError("无法固定自签名证书，请检查 bin/tls.cer 和 OpenSSL。已停止生成订阅。") from None
 
 
 def node_outbounds(args, settings):
     nodes, skipped, seen = [], [], set()
     # All direct self-signed inbounds share one certificate per export.
-    fingerprint = None
+    pins = None
     try:
         hop_state = hy2_hopping.read_state(args.conf_dir.parent / "hy2-hopping" / "state.json")
     except hy2_hopping.HoppingError as error:
@@ -373,10 +394,9 @@ def node_outbounds(args, settings):
                     if tls:
                         node["tls"] = copy.deepcopy(tls)
                         if tls.get("insecure"):
-                            if fingerprint is None:
-                                fingerprint = local_certificate_fingerprint(args.conf_dir.parent / "bin" / "tls.cer")
-                            if fingerprint:
-                                node["_certificate_sha256"] = fingerprint
+                            if pins is None:
+                                pins = certificate_pins(args.conf_dir.parent / "bin" / "tls.cer")
+                            node["_certificate_sha256"], node["_spki_sha256"] = pins
                     if transport:
                         # Whitelist client transport fields, not the full inbound.
                         node["transport"] = {key: copy.deepcopy(transport[key]) for key in
@@ -386,6 +406,8 @@ def node_outbounds(args, settings):
                     if identity not in seen:
                         nodes.append(node)
                         seen.add(identity)
+        except CertificateError:
+            raise
         except (SubscriptionError, OSError, ValueError, TypeError, AttributeError, KeyError) as error:
             # Never print the JSON or credentials from an invalid input.
             if isinstance(error, SubscriptionError) and "格式无效；请修复" in str(error):
@@ -486,7 +508,7 @@ def mihomo_node(node):
         if protocol in ("vmess", "vless"):
             result["tls"] = True
         result["servername" if protocol == "vmess" else "sni"] = tls.get("server_name", node["server"])
-        result["skip-cert-verify"] = tls.get("insecure", False)
+        result["skip-cert-verify"] = False
         if node.get("_certificate_sha256"):
             result["fingerprint"] = node["_certificate_sha256"]
         if tls.get("alpn"):
@@ -519,11 +541,26 @@ def mihomo_node(node):
     return result
 
 
+def sing_box_node(node):
+    result = {key: value for key, value in node.items() if not key.startswith("_")}
+    if node.get("tls", {}).get("insecure"):
+        tls = result["tls"] = dict(node["tls"])
+        tls.pop("insecure")
+        tls["certificate_public_key_sha256"] = [node["_spki_sha256"]]
+        tls.setdefault("server_name", "tls")
+    return result
+
+
 def render(args, settings):
     nodes, skipped = node_outbounds(args, settings)
     report = {"nodes": len(nodes), "clients": {}, "skipped": skipped, "warnings": []}
     if any(node.get("tls", {}).get("insecure") for node in nodes):
-        report["warnings"].append("直连 TLS 节点沿用原脚本的自签名证书设置；订阅下载使用独立 HTTPS 证书。")
+        report["warnings"].append("自签名节点需 sing-box 1.13+ 或支持证书指纹的 Mihomo。"
+                                  "分享链接可能跳过验证，请确认客户端支持 Hy2 pinSHA256，其他协议请手动核对证书指纹。")
+    if any(node.get("_hy2_hop_range") for node in nodes):
+        report["warnings"].append(
+            f"Hy2 跳跃每个节点使用 {hy2_hopping.SIZE} 个外部 UDP 端口，请用 sb hy2-hop status 核对范围。"
+            "请按需配置云安全组，UFW 只需允许转发后的监听端口。不支持跳跃的客户端可能只使用单端口。")
     links = []
     for node in nodes:
         # Raw URI cannot reliably represent sing-box's HTTP/QUIC transports in all clients.
@@ -543,7 +580,7 @@ def render(args, settings):
     outputs["mihomo.yaml"] = json_text({"mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "info",
                                          "proxies": proxies, "proxy-groups": [{"name": "PROXY", "type": "select",
                                          "proxies": [p["name"] for p in proxies] + ["DIRECT"]}], "rules": ["MATCH,PROXY"]})
-    sing_box_nodes = [{key: value for key, value in node.items() if not key.startswith("_")} for node in nodes]
+    sing_box_nodes = [sing_box_node(node) for node in nodes]
     outputs["sing-box.json"] = json_text({
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "local", "tag": "local-dns"},
@@ -814,6 +851,127 @@ def apply_settings(args, settings, restart=restart_caddy):
     return report
 
 
+def observed_ip(server):
+    """Check only the configured address family. Never put a token into argv."""
+    family = "-4" if ipaddress.ip_address(server).version == 4 else "-6"
+    for url in ("https://one.one.one.one/cdn-cgi/trace", "https://api64.ipify.org"):
+        try:
+            result = subprocess.run(["wget", family, "--no-proxy", "--timeout=4", "--tries=1", "-qO-", url],
+                                    timeout=6, check=True, capture_output=True)
+            value = result.stdout.decode("ascii").strip()
+            if "cdn-cgi" in url:
+                value = next(line[3:] for line in value.splitlines() if line.startswith("ip="))
+            return public_ip(value)
+        except (OSError, subprocess.SubprocessError, SubscriptionError, UnicodeError, StopIteration):
+            continue
+    return None
+
+
+def service_active(init_system):
+    command = (["systemctl", "is-active", "--quiet", "caddy"] if init_system == "systemd"
+               else ["rc-service", "caddy", "status"])
+    try:
+        return subprocess.run(command, timeout=5, capture_output=True).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def check_routes(args, settings, context):
+    """Connect strictly to loopback. Validate the public identity before sending any path."""
+    if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+        raise SubscriptionError("健康检查要求验证证书链和地址")
+    host = endpoint_host(settings)
+    port = port_number(settings["https_port"])
+    expires, passed = None, 0
+    for filename in FILES:
+        for loopback in ("127.0.0.1", "::1"):
+            try:
+                with socket.create_connection((loopback, port), timeout=4) as raw:
+                    with context.wrap_socket(raw, server_hostname=host) as tls:
+                        expiry = ssl.cert_time_to_seconds(tls.getpeercert()["notAfter"])
+                        expires = min(expires, expiry) if expires else expiry
+                        path = "/sub/" + settings["token"] + "/" + filename
+                        request = f"GET {path} HTTP/1.1\r\nHost: {authority(host, port)}\r\nConnection: close\r\n\r\n"
+                        tls.sendall(request.encode("ascii"))
+                        with http.client.HTTPResponse(tls) as response:
+                            response.begin()
+                            target = args.output_dir / filename
+                            if response.status == 200 and target.is_file() and not target.is_symlink():
+                                expected = target.read_bytes()
+                                if expected and response.read(len(expected) + 1) == expected:
+                                    passed += 1
+                        break
+            except (OSError, http.client.HTTPException, KeyError, ValueError):
+                continue
+    return expires, passed
+
+
+def credential_permissions_ok(args, settings):
+    """Check the files containing tokens or node credentials without changing them."""
+    if os.name != "posix":
+        return True
+    try:
+        gid = output_access(settings)
+        shared = [args.output_dir / name for name in FILES]
+        if settings.get("version", 1) >= 2:
+            shared.append(args.caddy_dir / "sites" / "sing-box-subscription.conf")
+        for path in [args.settings, *shared]:
+            if path.is_symlink() or not path.is_file():
+                return False
+            info = path.stat()
+            group_read = path != args.settings and gid is not None and info.st_gid == gid
+            allowed = 0o640 if group_read else 0o600
+            if info.st_uid != os.geteuid() or (info.st_mode & 0o777) & ~allowed:
+                return False
+    except (OSError, SubscriptionError):
+        return False
+    return True
+
+
+def health(args, settings):
+    if not settings.get("enabled"):
+        print("订阅已关闭，未发起网络检查。")
+        return 1
+    ok = service_active(args.init_system)
+    print("Caddy 正在运行" if ok else "未能确认 Caddy 运行状态")
+    if not credential_permissions_ok(args, settings):
+        print("订阅凭据文件缺失或权限异常，请检查设置、Caddy 订阅配置和导出文件的所有者与读写权限。")
+        ok = False
+    if settings.get("version", 1) >= 2:
+        server = public_ip(settings["server"])
+        current = observed_ip(server)
+        if current == server:
+            print("公网出口 IP 与订阅地址一致")
+        else:
+            print("无法检测公网出口 IP" if not current else "公网出口 IP 与订阅地址不同，请核对多 IP 或 NAT 配置")
+            ok = False
+    else:
+        print("旧版域名订阅，跳过公网 IP 比对")
+    # A working HTTP route may still serve an old generation after a key change.
+    try:
+        current_files, _ = render(args, settings)
+        fresh = all(not (args.output_dir / name).is_symlink() and
+                    (args.output_dir / name).read_bytes() == content.encode("utf-8")
+                    for name, content in current_files.items())
+    except (SubscriptionError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        fresh = False
+    if not fresh:
+        print("已发布订阅与当前配置不一致或无法生成，请检查节点和证书后运行 sb sub refresh。")
+        ok = False
+    expires, passed = check_routes(args, settings, create_subscription_context())
+    if expires is None:
+        print("本机 HTTPS 连接失败或证书链、地址校验失败")
+        ok = False
+    else:
+        hours = (expires - time.time()) / 3600
+        print(f"HTTPS 证书剩余 {hours:.1f} 小时")
+        if hours < 24:
+            print("证书不足 24 小时到期，请检查 Caddy 续期日志和验证端口")
+            ok = False
+    print(f"本机 HTTPS 订阅内容核对通过 {passed}/{len(FILES)}，公网可达性需从外部确认。")
+    return 0 if ok and passed == len(FILES) else 1
+
+
 def print_urls(settings):
     if not settings.get("enabled"):
         print("订阅已关闭")
@@ -823,6 +981,8 @@ def print_urls(settings):
     base = "https://" + host + (":" + str(settings["https_port"]) if settings["https_port"] != 443 else "")
     if settings.get("version", 1) < 2:
         print("当前为旧版域名配置，运行 sb sub setup 可切换到公网 IP HTTPS 订阅")
+    print("请按密码保管订阅链接，持有链接即可下载全部节点凭据。"
+          "重置令牌仅撤销旧链接，泄露后还需更换相关节点密码或 UUID。", file=sys.stderr)
     for client, filename in zip(CLIENTS, FILES):
         print(client + ": " + base + "/sub/" + settings["token"] + "/" + filename)
 
@@ -842,7 +1002,7 @@ def main():
         setup.add_argument("--server", required=True)
         setup.add_argument("--https-port", type=int, default=443)
         setup.add_argument("--reader-user", default="root")
-    for command in ("refresh", "urls", "status", "reset-token", "disable", "check-caddy", "check-ca"):
+    for command in ("refresh", "urls", "status", "reset-token", "disable", "check-caddy", "check-ca", "health"):
         commands.add_parser(command)
     args = parser.parse_args()
     try:
@@ -856,6 +1016,8 @@ def main():
         if args.command == "check-ca":
             create_subscription_context()
             return 0
+        if args.command == "health":
+            return health(args, load_settings(args))
         with locked(args.settings):
             if args.command == "setup":
                 require_caddy_version(args)
@@ -886,13 +1048,16 @@ def main():
                     raise SubscriptionError("请先运行 sb sub setup 将旧域名订阅切换为 IP HTTPS")
                 require_caddy_version(args)
                 settings["token"] = secrets.token_hex(32)
-                apply_settings(args, settings)
+                try:
+                    apply_settings(args, settings)
+                except CertificateError as error:
+                    raise SubscriptionError("节点证书异常，重置失败，旧链接仍有效。如需立即停用订阅，请运行 sb sub disable。") from error
                 print_urls(settings)
             elif args.command == "disable":
                 settings["enabled"] = False
                 settings["token"] = secrets.token_hex(32)
                 apply_settings(args, settings)
-                print("订阅已关闭，旧链接已失效")
+                print("订阅已关闭，旧链接已失效。已导入的节点凭据仍然有效。")
         return 0
     except (SubscriptionError, OSError, KeyError, ValueError, TypeError, AttributeError):
         error = sys.exc_info()[1]
