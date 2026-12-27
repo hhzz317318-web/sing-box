@@ -90,13 +90,8 @@ download_restore() {
     [[ $is_download_target ]] || return 1
     if [[ $is_download_backup ]]; then
         if [[ $is_download_kind == sh ]]; then
-            local failed_dir="$is_download_target.failed-$RANDOM"
-            mv -- "$is_download_target" "$failed_dir" || return 1
-            if ! mv -- "$is_download_backup" "$is_download_target"; then
-                mv -- "$failed_dir" "$is_download_target"
-                return 1
-            fi
-            rm -rf -- "$failed_dir"
+            # switch_scripts already rolls a failed script upgrade back.
+            return 1
         else
             mv -f -- "$is_download_backup" "$is_download_target" || return 1
         fi
@@ -223,14 +218,9 @@ download() {
     # over or rewritten, and live programs are replaced with atomic renames.
     local replacement
     if [[ $kind == sh ]]; then
-        replacement=$(mktemp -d "$parent/.sh-new.XXXXXXXX") || { rm -rf -- "$tmpdir"; return 1; }
-        if { [[ -d $target ]] && ! cp -a "$target/." "$replacement/"; } || ! cp -a "$candidate/." "$replacement/" || ! chmod +x "$replacement/sing-box.sh"; then
-            rm -rf -- "$replacement" "$tmpdir"; return 1
-        fi
-        if [[ -d $target ]]; then
-            backup=$(mktemp -d "$parent/.sh-previous.XXXXXXXX") || { rm -rf -- "$replacement" "$tmpdir"; return 1; }
-            rmdir "$backup" && mv -- "$target" "$backup" || { rm -rf -- "$replacement" "$tmpdir"; return 1; }
-        fi
+        backup=$(python3 -I "$verifier" switch "$candidate" "$target") || {
+            rm -rf -- "$tmpdir"; return 1;
+        }
     else
         replacement=$(mktemp "$parent/.program-new.XXXXXXXX") || { rm -rf -- "$tmpdir"; return 1; }
         if ! cp -p -- "$candidate" "$replacement"; then
@@ -243,8 +233,7 @@ download() {
             fi
         fi
     fi
-    if ! mv -f -- "$replacement" "$target"; then
-        [[ $kind != sh || ! $backup ]] || mv -- "$backup" "$target"
+    if [[ $kind != sh ]] && ! mv -f -- "$replacement" "$target"; then
         rm -rf -- "$replacement" "$tmpdir"
         return 1
     fi

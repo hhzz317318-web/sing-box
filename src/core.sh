@@ -346,6 +346,12 @@ create() {
         is_json_file=$is_conf_dir/$is_config_name
         # get json
         [[ $is_change || ! $json_str ]] && get protocol $2
+        # An edit must not allocate a new range or enable a disabled node.
+        if [[ $is_change && $is_config_file && $is_old_net == hysteria2 && $is_protocol == hysteria2 && ! $is_test_json && ! $is_gen ]]; then
+            hy2_hopping_edit || return 1
+            manage restart &
+            return 0
+        fi
         [[ $net == "reality" ]] && is_add_public_key=",outbounds:[{type:\"direct\"},{tag:\"public_key_$is_public_key\",type:\"direct\"}]"
         is_new_json=$(jq "{inbounds:[{tag:\"$is_config_name\",type:\"$is_protocol\",$is_listen,listen_port:$port,$json_str}]$is_add_public_key}" <<<{})
         [[ $is_test_json ]] && return # tmp test
@@ -360,7 +366,7 @@ create() {
         [[ $is_config_file ]] && is_no_del_msg=1 && del $is_config_file
         # save json to file
         cat <<<$is_new_json >$is_json_file
-        if [[ $is_protocol == hysteria2 ]] && declare -F hy2_hopping_auto_setup >/dev/null; then
+        if [[ $is_protocol == hysteria2 && ! $is_change ]] && declare -F hy2_hopping_auto_setup >/dev/null; then
             hy2_hopping_auto_setup "$is_config_name"
         fi
         if [[ $is_new_install ]]; then
@@ -1099,7 +1105,7 @@ add() {
     fi
 
     # create json
-    create server $is_new_protocol
+    create server $is_new_protocol || return 1
 
     # show config info.
     info
@@ -1747,7 +1753,7 @@ main() {
         _try_enable_bbr
         ;;
     c | config | change)
-        change ${@:2}
+        change "${@:2}"
         ;;
     # client | genc)
     #     create client $2
@@ -1841,6 +1847,9 @@ main() {
         }
         update $is_update_name $is_update_ver
         ;;
+    backups)
+        python3 -I "$is_sh_dir/src/release.py" backups "$is_core_dir" "$is_caddy_bin"
+        ;;
     ssss | ss2022)
         get $@
         ;;
@@ -1878,11 +1887,11 @@ main() {
         change test $1
         if [[ $is_change_id ]]; then
             unset is_try_change
-            [[ $2 ]] && {
-                change $2 $1 ${@:3}
-            } || {
+            if [[ $2 ]]; then
+                change "$2" "$1" "${@:3}"
+            else
                 change
-            }
+            fi
         else
             err "无法识别 ($1), 获取帮助请使用: $is_core help"
         fi

@@ -67,7 +67,7 @@ subscription_watch_begin() {
     # These commands cannot change node connection parameters. In particular,
     # viewing URLs/status and manually refreshing must not trigger a second write.
     case $1 in
-    hy2-hop | sub | subscription | i | info | s | status | v | ver | version | h | help | --help | ip | url | qr | debug | log | bbr | dns | start | stop | r | restart | t | test | get-port | u | up | update | U | update.sh | bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
+    backups | hy2-hop | sub | subscription | i | info | s | status | v | ver | version | h | help | --help | ip | url | qr | debug | log | bbr | dns | start | stop | r | restart | t | test | get-port | u | up | update | U | update.sh | bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
         return 0 ;;
     esac
     is_sub_before=$(subscription_fingerprint) || {
@@ -165,7 +165,7 @@ subscription() {
         echo "4) 重置访问令牌（旧链接立即失效）"
         echo "5) 关闭订阅"
         echo "6) 查看状态"
-        echo "7) 检查证书与订阅健康状态"
+        echo "7) 检查证书、订阅节点与 Hy2 跳跃状态"
         read -r -p "请选择 [1-7]: " sub_action
     fi
     case $sub_action in

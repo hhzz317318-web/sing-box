@@ -68,8 +68,8 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=hhzz317318-web/sing-box
-script_version=v1.27
-verifier_sha256=93331183c7eb86bb6cd867958ed78449f2e028be4ab4b96ba6c1198a4c862610
+script_version=v1.28
+verifier_sha256=7778af5da7870b5bf465cb339cb597a9b166910261ea49c74f811f2f2e3739ad
 is_pkg="wget tar bash python3 ca-certificates openssl"
 subscription_auto=1
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
@@ -325,13 +325,7 @@ main() {
         install_pkg wget tar bash python3 ca-certificates openssl
         [[ -f $is_pkg_ok ]] || exit_and_del_tmpdir
         stage_scripts || { msg err "脚本下载或校验失败，现有安装未修改"; exit_and_del_tmpdir; }
-        script_backup="$is_core_dir/sh-backup-$(date +%Y%m%d%H%M%S)-$RANDOM"
-        cp -a "$is_sh_dir" "$script_backup" || exit_and_del_tmpdir
-        cp -a "$tmpdir/staged/." "$is_sh_dir/" || {
-            cp -a "$script_backup/." "$is_sh_dir/"
-            exit_and_del_tmpdir
-        }
-        chmod +x "$is_sh_dir/sing-box.sh"
+        script_backup=$(python3 -I "$tmpdir/staged/src/release.py" switch "$tmpdir/staged" "$is_sh_dir") || exit_and_del_tmpdir
         msg ok "脚本迁移完成，节点与服务配置已保留。备份: $script_backup"
         if [[ $subscription_auto == 1 ]]; then
             "$is_sh_bin" sub setup ${subscription_address:+"$subscription_address"} || {

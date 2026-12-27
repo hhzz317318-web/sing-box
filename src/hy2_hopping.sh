@@ -6,9 +6,26 @@ hy2_hopping_run() {
         --state-file "$is_hy2_hopping_state" "$@"
 }
 
+hy2_hopping_edit() {
+    local -a params
+    # Password-only edits keep operator-provided filenames unchanged.
+    [[ $is_change_id == 4 ]] && is_config_name=$is_config_file
+    params=(edit "$is_config_name" --previous "$is_config_file" --listen-port "$port")
+    if [[ $is_change_id == 4 || $is_use_pass ]]; then
+        printf '%s' "$password" | hy2_hopping_run "${params[@]}" --password-stdin || return 1
+    else
+        hy2_hopping_run "${params[@]}" || return 1
+    fi
+    if [[ $is_dont_auto_exit ]]; then
+        unset is_config_file
+    else
+        is_config_file=$is_config_name
+    fi
+}
+
 hy2_hopping_auto_setup() {
     hy2_hopping_run setup "$1" || {
-        echo "Hy2 节点配置已保留；跳跃未启用，请配置好 UFW 后运行 sb hy2-hop setup。" >&2
+        echo "Hy2 节点配置已保留，跳跃设置失败。请先检查 UFW 和 sb hy2-hop status。" >&2
         return 0
     }
 }
@@ -16,7 +33,7 @@ hy2_hopping_auto_setup() {
 hy2_hopping_sync_existing() {
     [[ -f $is_hy2_hopping_state ]] || return 0
     hy2_hopping_run sync >/dev/null || {
-        echo "Hy2 NAT 同步失败，请运行 sb hy2-hop setup 检查；节点配置未修改。" >&2
+        echo "Hy2 NAT 同步失败，请检查 sb hy2-hop status，恢复后执行 sb hy2-hop sync。" >&2
         return 1
     }
 }

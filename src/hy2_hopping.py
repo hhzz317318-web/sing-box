@@ -196,11 +196,11 @@ def foreign_ranges(text):
     return result
 
 
-def atomic_write(path, text, private=False):
+def atomic_write(path, text, private=False, copy_from=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise HoppingError("拒绝替换符号链接：" + path.name)
-    previous = path.stat() if path.exists() else None
+    previous = copy_from.stat() if copy_from else (path.stat() if path.exists() else None)
     fd, filename = tempfile.mkstemp(prefix=".hy2-", dir=path.parent)
     try:
         os.chmod(filename, 0o600 if private or previous is None else previous.st_mode & 0o777)
@@ -210,7 +210,10 @@ def atomic_write(path, text, private=False):
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(filename, path)
+        if copy_from:
+            os.link(filename, path)
+        else:
+            os.replace(filename, path)
     finally:
         if os.path.exists(filename):
             os.unlink(filename)
@@ -234,9 +237,15 @@ class UfwBackend:
 
     def active(self):
         try:
-            return "Status: active" in self.run(["ufw", "status"]).stdout
-        except (OSError, subprocess.SubprocessError):
+            output = self.run(["ufw", "status"]).stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            raise HoppingError("无法查询 UFW 状态，未修改跳跃规则或记录") from error
+        status = [line.strip() for line in output.splitlines() if line.strip().startswith("Status:")]
+        if status == ["Status: active"]:
+            return True
+        if status == ["Status: inactive"]:
             return False
+        raise HoppingError("无法识别 UFW 状态，未修改跳跃规则或记录")
 
     def validate(self, text):
         self.run(["iptables-restore", "--test"], nat_table(text))
@@ -284,7 +293,86 @@ def apply_runtime(backend, rules, *, reload_ufw):
     backend.verify(rules)
 
 
-def configure(args, action, backend=None, occupied=None):
+def prepare_edit(args, state, nodes, occupied, password):
+    """Plan a menu edit without removing the live node before NAT validation."""
+    for name in (args.previous, args.node):
+        if not name or Path(name).name != name or not name.endswith(".json") or "\\" in name:
+            raise HoppingError("Hy2 节点文件名无效")
+    source, target = args.conf_dir / args.previous, args.conf_dir / args.node
+    old_key, new_key = source.name + ":0", target.name + ":0"
+    if old_key not in nodes or source.is_symlink():
+        raise HoppingError("未找到原 Hy2 节点，已停止修改")
+    if source != target and (target.exists() or target.is_symlink() or new_key in state["nodes"]):
+        raise HoppingError("目标文件名或跳跃记录已存在，未覆盖其他节点")
+    original = source.read_bytes()
+    document = parse_jsonc(original.decode("utf-8-sig"))
+    inbound = document["inbounds"][0]
+    listener = port(args.listen_port)
+    if listener != inbound["listen_port"] and listener in occupied:
+        raise HoppingError("新监听端口与其他节点冲突")
+    inbound["listen_port"] = listener
+    if inbound.get("tag") == source.name:
+        inbound["tag"] = target.name
+    if password is not None:
+        if not password or not inbound.get("users") or not isinstance(inbound["users"][0], dict):
+            raise HoppingError("Hy2 密码或用户信息无效")
+        inbound["users"][0]["password"] = password
+    # An allocation belongs to its inbound, not to the port in its filename.
+    for key, item in list(nodes.items()):
+        if item["file"] != source.name:
+            continue
+        moved = target.name + ":" + str(item["index"])
+        if moved != key and moved in state["nodes"]:
+            raise HoppingError("新文件名已有跳跃记录")
+        item["file"] = target.name
+        if key == old_key:
+            item["port"] = listener
+        nodes[moved] = nodes.pop(key)
+        if key in state["nodes"]:
+            entry = state["nodes"].pop(key)
+            entry.update(item)
+            state["nodes"][moved] = entry
+    occupied.add(listener)
+
+    def commit():
+        if source.is_symlink() or source.read_bytes() != original:
+            raise HoppingError("节点已被其他操作修改，请重试")
+        content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        if source == target:
+            atomic_write(source, content)
+        else:
+            # Publish without overwriting a file created since validation.
+            atomic_write(target, content, copy_from=source)
+            try:
+                source.unlink()
+            except OSError:
+                target.unlink()
+                raise
+    return commit
+
+
+def check_runtime(conf_dir, backend=None):
+    """Read-only check of the saved mappings, listeners and owned live redirects."""
+    path = conf_dir.parent / "hy2-hopping" / "state.json"
+    state = read_state(path)
+    if not path.exists():
+        return None
+    backend = backend or UfwBackend()
+    nodes, _ = scan_nodes(conf_dir)
+    if any(key not in nodes or nodes[key]["port"] != item["port"] for key, item in state["nodes"].items()):
+        raise HoppingError("记录与节点监听端口不一致")
+    rules = nat_rules(state)
+    if rules:
+        if not state["applied"]:
+            raise HoppingError("范围已保存，NAT 尚未应用")
+        if not backend.active():
+            raise HoppingError("UFW 未启用，记录仍标记为已应用")
+    if not runtime_matches(backend, rules):
+        raise HoppingError("无法确认运行中的 NAT 规则与保存记录一致")
+    return len(rules)
+
+
+def configure(args, action, backend=None, occupied=None, password=None):
     backend = backend or UfwBackend()
     with locked(args.state_file):
         old = read_state(args.state_file)
@@ -295,6 +383,12 @@ def configure(args, action, backend=None, occupied=None):
         original = before.read_text(encoding="utf-8") if before.exists() else None
         reserved = foreign_ranges(original) if original is not None else []
         nodes, node_ports = scan_nodes(args.conf_dir)
+        commit_node = None
+        if action == "edit":
+            commit_node = prepare_edit(args, state, nodes, node_ports, password)
+            if not state["nodes"]:
+                commit_node()
+                return state
         state["nodes"] = {key: item for key, item in state["nodes"].items() if key in nodes}
         for key, item in state["nodes"].items():
             item["port"] = nodes[key]["port"]
@@ -322,7 +416,11 @@ def configure(args, action, backend=None, occupied=None):
                 raise HoppingError("已有跳跃范围与节点监听端口冲突；未修改节点或规则")
             if any(item["start"] <= end and start <= item["end"] for start, end in reserved):
                 raise HoppingError("已有跳跃范围与其他 UDP NAT 规则冲突；未修改规则")
+        if original is None and old["applied"]:
+            raise HoppingError("找不到 before.rules，已保留正在使用的跳跃规则和记录")
         active = original is not None and backend.active()
+        if active is not True and active is not False:
+            raise HoppingError("UFW 状态未知，未修改跳跃规则或记录")
         rules = nat_rules(state)
         desired = update_nat(original, rules) if original is not None else None
         state["applied"] = bool(active)
@@ -350,6 +448,8 @@ def configure(args, action, backend=None, occupied=None):
                 apply_runtime(backend, rules if active else [], reload_ufw=active)
             if serialized != old_text:
                 atomic_write(args.state_file, serialized, private=True)
+            if commit_node:
+                commit_node()
         except (OSError, subprocess.SubprocessError, HoppingError, KeyboardInterrupt) as error:
             if wrote_rules:
                 atomic_write(before, original)
@@ -387,7 +487,9 @@ def main():
     parser.add_argument("--conf-dir", type=Path, default=Path("/etc/sing-box/conf"))
     parser.add_argument("--state-file", type=Path, default=Path("/etc/sing-box/hy2-hopping/state.json"))
     parser.add_argument("--before-file", type=Path, default=Path("/etc/ufw/before.rules"))
-    parser.add_argument("action", choices=("setup", "sync", "status", "disable", "reserved", "uri"))
+    parser.add_argument("action", choices=("setup", "sync", "status", "disable", "reserved", "uri", "edit"))
+    parser.add_argument("--previous")
+    parser.add_argument("--password-stdin", action="store_true")
     parser.add_argument("node", nargs="?")
     parser.add_argument("--size", type=int, default=SIZE, help="新分配范围宽度，已有范围保持不变")
     parser.add_argument("--server", default="")
@@ -417,11 +519,18 @@ def main():
                             print("mport=" + ports)
                         break
                 return 0
-            state = dict(state, ufw_active=UfwBackend().active())
+            try:
+                state = dict(state, ufw_active=UfwBackend().active())
+            except HoppingError:
+                print(json.dumps(dict(state, ufw_active=None), ensure_ascii=False, indent=2))
+                raise
         else:
             if os.name != "posix" or os.geteuid() != 0:
                 raise HoppingError("请在 Linux VPS 上以 root 管理端口跳跃")
-            state = configure(args, args.action)
+            password = sys.stdin.read() if args.action == "edit" and args.password_stdin else None
+            state = configure(args, args.action, password=password)
+            if args.action == "edit":
+                return 0
         print(json.dumps(state, ensure_ascii=False, indent=2))
         if args.action != "status":
             print("IPv4 NAT 已应用。请自行配置目标 UDP 端口的 UFW 放行及云安全组。" if state["applied"] else

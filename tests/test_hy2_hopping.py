@@ -305,6 +305,107 @@ class HoppingTests(unittest.TestCase):
             value = "mport=" + str(expected["start"]) + "-" + str(expected["end"]) if active else ""
             self.assertEqual(result.stdout.strip(), value)
 
+    def test_ufw_query_errors_never_clear_live_state(self):
+        saved = self.setup()
+        original = self.before.read_bytes(), self.args.state_file.read_bytes()
+        for failure in (subprocess.TimeoutExpired("ufw", 45), OSError("missing"),
+                        subprocess.CalledProcessError(1, "ufw"), "unknown", "", "Status: active?\n"):
+            backend = hop.UfwBackend()
+            for action in ("setup", "sync", "disable"):
+                with self.subTest(failure=failure, action=action), patch.object(backend, "run") as run:
+                    if isinstance(failure, str):
+                        run.return_value = SimpleNamespace(stdout=failure)
+                    else:
+                        run.side_effect = failure
+                    with self.assertRaisesRegex(hop.HoppingError, "UFW"):
+                        hop.configure(self.args, action, backend, occupied=set())
+                    run.assert_called_once_with(["ufw", "status"])
+                    self.assertEqual((self.before.read_bytes(), self.args.state_file.read_bytes()), original)
+                    self.assertEqual(hop.read_state(self.args.state_file), saved)
+        with patch.object(backend, "run", return_value=SimpleNamespace(stdout="Status: inactive\n")):
+            self.assertIs(backend.active(), False)
+
+    def test_missing_rules_file_does_not_clear_live_allocation(self):
+        original = self.setup()
+        self.before.rename(self.before.with_name("held"))
+        try:
+            backend = FakeBackend()
+            with self.assertRaisesRegex(hop.HoppingError, "before.rules"):
+                hop.configure(self.args, "sync", backend)
+            self.assertEqual(backend.applied_rules, [])
+            self.assertEqual(hop.read_state(self.args.state_file), original)
+        finally:
+            self.before.with_name("held").rename(self.before)
+
+    def test_menu_port_edit_renames_record_and_preserves_other_fields(self):
+        second = self.save_node("another.json", 3401)
+        saved = self.setup()
+        old_key = self.node.name + ":0"
+        self.args.previous, self.args.node, self.args.listen_port = self.node.name, "Hy2-4001.json", 4001
+        with patch.object(hop, "allocate_range", side_effect=AssertionError):
+            updated = hop.configure(self.args, "edit", FakeBackend())
+        self.assertNotIn(old_key, updated["nodes"])
+        item = updated["nodes"][self.args.node + ":0"]
+        self.assertEqual(item, dict(saved["nodes"][old_key], file=self.args.node, port=4001))
+        self.assertEqual(updated["nodes"][second.name + ":0"], saved["nodes"][second.name + ":0"])
+        self.assertFalse(self.node.exists())
+        expected = json.loads(self.original_node)
+        expected["inbounds"][0]["listen_port"] = 4001
+        self.assertEqual(json.loads((self.conf / self.args.node).read_text()), expected)
+        self.assertIn("--to-ports 4001", self.before.read_text())
+
+    def test_failed_edit_restores_old_node_state_and_rules(self):
+        saved = self.setup()
+        before = self.before.read_bytes()
+        self.args.previous, self.args.node, self.args.listen_port = self.node.name, "Hy2-4001.json", 4001
+        for backend in (FakeBackend(fail_reload=True), FakeBackend(fail_verify=True), FakeBackend(active=None)):
+            with self.assertRaises(hop.HoppingError):
+                hop.configure(self.args, "edit", backend)
+            self.assertFalse((self.conf / self.args.node).exists())
+            self.assertEqual(self.node.read_bytes(), self.original_node)
+            self.assertEqual(self.before.read_bytes(), before)
+            self.assertEqual(hop.read_state(self.args.state_file), saved)
+        with patch.object(hop.os, "link", side_effect=OSError("out of space")):
+            with self.assertRaises(hop.HoppingError):
+                hop.configure(self.args, "edit", FakeBackend())
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+        self.assertEqual(self.before.read_bytes(), before)
+        self.assertEqual(hop.read_state(self.args.state_file), saved)
+        dest = self.save_node(self.args.node, 9930)
+        other = dest.read_bytes()
+        with self.assertRaises(hop.HoppingError):
+            hop.configure(self.args, "edit", FakeBackend())
+        self.assertEqual(dest.read_bytes(), other)
+
+    def test_password_edit_does_not_auto_enable_or_allocate(self):
+        self.args.previous = self.args.node = self.node.name
+        self.args.listen_port = 30251
+        hop.configure(self.args, "edit", FakeBackend(), password="first")
+        self.assertFalse(self.args.state_file.exists())
+        self.setup()
+        disabled = hop.configure(self.args, "disable", FakeBackend())
+        updated = hop.configure(self.args, "edit", FakeBackend(), password='changed @ "#')
+        self.assertEqual(updated, disabled)
+        self.assertFalse(hop.nat_rules(updated))
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertEqual(json.loads(self.node.read_bytes())["inbounds"][0]["users"][0]["password"], 'changed @ "#')
+
+    def test_readonly_nat_check_detects_missing_duplicate_and_stale_listeners(self):
+        backend = FakeBackend()
+        self.assertIsNone(hop.check_runtime(self.conf, backend))
+        saved = self.setup()
+        self.assertEqual(hop.check_runtime(self.conf, backend), 1)
+        self.assertEqual(backend.verifications, [hop.nat_rules(saved)])
+        for bad in (FakeBackend(fail_verify=True), FakeBackend(active=False)):
+            with self.assertRaises(hop.HoppingError):
+                hop.check_runtime(self.conf, bad)
+            self.assertEqual((bad.reloads, bad.applied_rules), (0, []))
+        self.save_node(self.node.name, 4001)
+        with self.assertRaisesRegex(hop.HoppingError, "监听端口"):
+            hop.check_runtime(self.conf, backend)
+        self.assertEqual(hop.read_state(self.args.state_file), saved)
+        self.assertEqual((backend.reloads, backend.applied_rules), (0, []))
+
     def test_backend_never_invokes_allow_deny_enable_or_user_rule_writes(self):
         backend = hop.UfwBackend()
         with patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="Status: active\n")) as run:

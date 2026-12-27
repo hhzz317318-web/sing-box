@@ -949,7 +949,7 @@ def health(args, settings):
         print("旧版域名订阅，跳过公网 IP 比对")
     # A working HTTP route may still serve an old generation after a key change.
     try:
-        current_files, _ = render(args, settings)
+        current_files, report = render(args, settings)
         fresh = all(not (args.output_dir / name).is_symlink() and
                     (args.output_dir / name).read_bytes() == content.encode("utf-8")
                     for name, content in current_files.items())
@@ -957,6 +957,29 @@ def health(args, settings):
         fresh = False
     if not fresh:
         print("已发布订阅与当前配置不一致或无法生成，请检查节点和证书后运行 sb sub refresh。")
+        ok = False
+    else:
+        for client, count in report["clients"].items():
+            print(f"{client} 可导入节点 {count} 个")
+            if count == 0:
+                ok = False
+        if not report["nodes"]:
+            print("没有可导出的节点。若已删除全部节点，请核对客户端是否保留了旧配置。")
+        elif not all(report["clients"].values()):
+            print("部分客户端没有可导入的节点，请运行 sb sub status 检查协议兼容性。")
+        if report["skipped"]:
+            print(f"生成时有 {len(report['skipped'])} 条跳过记录，详情见 sb sub status。")
+    try:
+        count = hy2_hopping.check_runtime(args.conf_dir)
+        if count is None:
+            print("Hy2 未配置跳跃，跳过 NAT 核对。")
+        elif count == 0:
+            print("Hy2 跳跃已关闭，未发现残留的受管 NAT 规则。")
+        else:
+            print(f"Hy2 跳跃正常，已核对 {count} 条运行中的 NAT 规则。")
+    except (hy2_hopping.HoppingError, OSError, ValueError) as error:
+        reason = str(error) if isinstance(error, hy2_hopping.HoppingError) else "无法读取配置或规则"
+        print("Hy2 跳跃检查异常，" + reason + "。请运行 sb hy2-hop status 核对。")
         ok = False
     expires, passed = check_routes(args, settings, create_subscription_context())
     if expires is None:
@@ -969,7 +992,9 @@ def health(args, settings):
             print("证书不足 24 小时到期，请检查 Caddy 续期日志和验证端口")
             ok = False
     print(f"本机 HTTPS 订阅内容核对通过 {passed}/{len(FILES)}，公网可达性需从外部确认。")
-    return 0 if ok and passed == len(FILES) else 1
+    ok = ok and passed == len(FILES)
+    print("订阅健康检查通过。" if ok else "订阅健康检查未通过，请检查上述提示。")
+    return 0 if ok else 1
 
 
 def print_urls(settings):

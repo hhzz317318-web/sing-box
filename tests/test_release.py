@@ -1,8 +1,11 @@
 """Test the bootstrap trust chain without contacting a live release."""
 import hashlib
 import io
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -37,12 +40,50 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(("script_version=" + release.VERSION + "\n").encode(), installer)
         self.assertNotIn(b"releases/latest/download", installer)
         digest = hashlib.sha256(installer).hexdigest()
-        for filename in ("README.md", "docs/subscription.md", "docs/hy2-hopping.md"):
+        for filename in ("docs/subscription.md", "docs/hy2-hopping.md"):
             text = (ROOT / filename).read_text(encoding="utf8")
             commands = re.findall(r"^  wget -qO .*?/sing-box/([^/]+)/install.sh &&\n  printf .*? ([0-9a-f]{64}) ", text, re.M)
             self.assertTrue(commands, filename)
             self.assertEqual(set(commands), {(release.VERSION, digest)})
             self.assertNotIn("/main/install.sh", text)
+
+    def quick_commands(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf8")
+        self.assertNotIn("/main/install.sh", readme)
+        upgrade, install = re.findall(r"^```bash\n(.*?)\n```$", readme, re.M | re.S)[:2]
+        self.assertNotIn("\n", upgrade + install)
+        return upgrade, install
+
+    def test_readme_shortcuts_use_pinned_release_and_check_before_install(self):
+        upgrade, install = self.quick_commands()
+        self.assertEqual(upgrade, f"sb update sh {release.VERSION} && sb sub refresh")
+        self.assertIn(upgrade, (ROOT / "docs/subscription.md").read_text(encoding="utf8"))
+        url = f"https://raw.githubusercontent.com/hhzz317318-web/sing-box/{release.VERSION}/install.sh"
+        digest = hashlib.sha256(self.files["install.sh"]).hexdigest()
+        self.assertIn(url, install)
+        self.assertIn(digest, install)
+        self.assertLess(install.index("sha256sum"), install.index("bash -c"))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"),
+                         "Bash quick installation")
+    def test_readme_install_refuses_bad_or_failed_downloads(self):
+        _, install = self.quick_commands()
+        # Intercept the download and execution. Only the real SHA-256 checker runs.
+        fixture = r"""
+wget() { cat; return "$DOWNLOAD_EXIT"; }
+bash() { echo "RUN_INSTALLER"; [[ $# == 2 && $1 == -c ]] || return 1; printf '%s\n' "$2"; }
+"""
+        payload = self.files["install.sh"]
+        for data, code in ((payload, 0), (payload, 1), (payload + b"# modified\n", 0), (payload[:40], 0), (b"", 0)):
+            with self.subTest(size=len(data), download_exit=code):
+                result = subprocess.run(["bash", "-c", fixture + install], input=data, capture_output=True,
+                                        env=dict(os.environ, DOWNLOAD_EXIT=str(code)), timeout=10)
+                if data == payload and not code:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(result.stdout.endswith(b"RUN_INSTALLER\n" + payload))
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(b"RUN_INSTALLER", result.stdout)
 
     def test_modified_sources_checker_or_version_are_refused(self):
         for name in ("src/release.py", "install.sh", "src/core.sh", "src/subscription.py"):

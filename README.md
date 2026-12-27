@@ -1,27 +1,40 @@
-# 一键升级至 v1.27（保留现有节点和 UFW 放行规则）
+# 一键升级至 v1.28（保留现有节点和 UFW 放行规则）
 
-已在使用本 fork 的公网 IP HTTPS 订阅时，如有直连自签名节点，请先确认 sing-box 客户端为 1.13+。然后在 VPS 的 **root 终端**复制执行下面的命令。它会先备份并升级管理脚本，成功后刷新订阅。
+**本 fork v1.27 已开启公网 IP HTTPS 订阅**时，在 VPS 的 root 终端执行下面一行。它会备份并升级管理脚本，成功后才刷新订阅。若有直连自签名节点，请先确认 sing-box 客户端为 1.13+。
 
 ```bash
-(
-  f=$(mktemp) || exit 1
-  trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
-  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
-  bash "$f" --upgrade-script --no-subscription
-) && sb sub refresh
+sb update sh v1.28 && sb sub refresh
 ```
 
-升级保留现有节点配置、UUID、密码、密钥、监听端口、已分配的 Hy2 跳跃范围和订阅地址。**这条命令不会改动 UFW 放行规则，也不会重载 UFW。** 已启用跳跃的节点无需再运行 `sb hy2-hop setup`。升级后可用 `sb v` 查看脚本版本。
+保留节点配置、密钥、订阅地址和 Hy2 跳跃范围。不会更新内核、修改 UFW 放行规则或重载 UFW。升级后在客户端刷新原订阅即可，无需重新导入或执行 `sb hy2-hop setup`。
 
-升级后可运行 `sb sub health` 检查订阅，再在客户端更新原订阅。无需重新导入链接。若提示刷新失败，请检查节点证书，修复后运行 `sb sub refresh`。
+- 短命令沿用 v1.27 的备份和切换方式。如果当前版本更早，或希望本次升级就使用 v1.28 的整体切换与回滚保护，请用[完整升级命令](docs/subscription.md#保持现有节点和订阅入口升级)。
+- 用 `sb v` 查看版本，用 `sb sub health` 检查订阅。若刷新失败，修复提示的问题后再运行 `sb sub refresh`。
 
-首次从原版 233boy 脚本迁移，或尚未成功开启 HTTPS 订阅时，请使用下方的完整迁移命令。手动下载安装包请看[Release 安装与升级说明](docs/subscription.md#使用-release-安装包)。
+# 一键安装（无需域名）
 
-## v1.27 安全增强
+**全新 VPS** 先在防火墙和安全组放行 **TCP 80、443**，再在 root 的 **Bash** 终端执行下面一行。需有 `wget` 和 `sha256sum`，请完整复制，保留校验值后的两个空格。
 
-- 安装入口和脚本包固定为 `v1.27`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
-- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端，详见[证书与下载校验说明](docs/subscription.md#v127-安全说明)。
+```bash
+(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh) && sha256sum -c <(echo 'f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348  -') <<<"$s" && bash -c "$s")
+```
+
+校验通过后安装依赖、sing-box 和 Caddy，自动识别公网 IP，申请并续期 HTTPS 证书。首次签发最多等待 180 秒。按输出放行节点端口，用 `sb sub urls` 查看四类客户端的订阅链接。
+
+- 已有 233boy 脚本、旧域名订阅或首次开启 HTTPS 订阅，请用[保留节点的迁移命令](docs/subscription.md#迁移已有的-233boy-脚本)。
+- 需要指定 IP、跳过订阅或使用非 Bash 终端时，见[完整安装命令](docs/subscription.md#全新安装)。依赖检查报错时，见[排查步骤](docs/subscription.md#安装时报订阅依赖检查失败)。
+
+## v1.28 稳定性增强
+
+- 编辑已有 Hy2 节点时，改端口沿用原跳跃范围，改密码保留跳跃的启停状态。未启用过跳跃的旧节点不会因编辑而自动分配范围。
+- 无法确认 UFW 状态时，停止同步并保留已有跳跃规则及记录。修改监听端口后，请自行检查新端口的 UFW 放行情况。
+- v1.28 安装器和更新命令在同一文件系统准备完整脚本，检查通过后整体切换。使用 `sb backups` 查看备份文件大小，脚本不会自动删除备份。
+- `sb sub health` 分别显示四种客户端的可导入节点数，并只读核对 Hy2 监听端口与运行中的 NAT 规则。任一客户端没有可用节点时会提示并返回非零。
+
+## 安装与订阅安全
+
+- 安装入口和脚本包固定为 `v1.28`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
+- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端，详见[证书与下载校验说明](docs/subscription.md#v128-安全说明)。
 - 请把订阅链接当作全部节点的密码保管。链接泄露时，先用 `sb sub reset-token` 撤销旧链接，再更换已泄露的节点密码或 UUID。升级不会自动重置这些凭据。
 - 运行 `sb sub health` 可检查 Caddy、凭据文件权限、HTTPS 证书剩余时间、出口 IP 和四类订阅内容。检查只在调用时运行，不写配置、不重启服务、不输出链接或令牌。出口 IP 查询会访问 Cloudflare 或 ipify，订阅检查只连接本机。
 
@@ -50,44 +63,6 @@ sb hy2-hop status
 `setup` 会修改 `/etc/ufw/before.rules` 中本脚本管理的 NAT 部分，并在 UFW 已启用时重载、核验；重复执行沿用已保存范围。**UFW 放行规则由你自行配置**：脚本不执行 `ufw allow/deny`，不改 `user.rules` 或 `before6.rules`，也不启用防火墙。请自行保证目标监听端口的 UDP 入站可达；如有云安全组，外部 UDP 范围也需允许到达 VPS。
 
 UFW 未启用或缺少 `before.rules` 时只保存待应用的分配，订阅继续使用原单端口；准备好后再次执行 `sb hy2-hop setup`。IPv6 或域名地址的节点导出保持单端口。范围、关闭方法和客户端兼容性见 [Hy2 端口跳跃说明](docs/hy2-hopping.md)。
-
-# 一键安装（无需域名）
-
-在 VPS 的 **root 终端**执行下面命令。安装程序会自动识别公网 IP，生成四类客户端的 HTTPS 订阅链接，并由 Caddy 自动申请、续期 IP 证书。
-
-请先在防火墙与安全组放行 **TCP 80、443**；命令会安装依赖、配置 sing-box 与 Caddy。首次签发证书最多等待 180 秒，节点端口按安装输出放行。
-
-```bash
-(
-  f=$(mktemp) || exit 1
-  trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
-  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
-  bash "$f"
-)
-```
-
-已有 233boy 脚本或旧版域名订阅时，使用以下命令备份并升级脚本、保留节点、切换到公网 IP HTTPS 订阅：
-
-```bash
-(
-  f=$(mktemp) || exit 1
-  trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
-  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
-  bash "$f" --upgrade-script
-)
-```
-
-查看四类客户端的订阅链接：
-
-```bash
-sb sub urls
-```
-
-订阅下载无需域名或 DNS 解析，链接以 `https://公网IP/` 开头。详细前提、端口及迁移说明见[本机订阅说明](docs/subscription.md)。
-
-旧版安装出现“订阅依赖检查失败”时，请使用本节的 `--upgrade-script` 迁移命令（不添加 `--no-subscription`），重新执行依赖检查和 HTTPS 订阅配置；详见[依赖检查排查](docs/subscription.md#安装时报订阅依赖检查失败)。
 
 # 本仓库扩展
 

@@ -9,6 +9,8 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import sys
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -77,7 +79,7 @@ class UpdateTests(unittest.TestCase):
 
         filename = {"sh": "code.tar.gz", "core": "sing-box-9.99-linux-amd64.tar.gz",
                     "caddy": "caddy_9.99_linux_amd64.tar.gz"}[kind]
-        self.metadata.write_text(json.dumps({"tag_name": "v1.27" if kind == "sh" else "v9.99", "draft": False,
+        self.metadata.write_text(json.dumps({"tag_name": "v1.28" if kind == "sh" else "v9.99", "draft": False,
             "assets": [{"name": filename, "digest": "sha256:" + hashlib.sha256(self.archive.read_bytes()).hexdigest()}]}))
 
     def run_update(self, body, **options):
@@ -177,16 +179,71 @@ update core v9.99
 
     def test_script_update_preserves_operator_files_and_nodes(self):
         self.package("sh")
-        result = self.run_update("update sh v1.27")
+        result = self.run_update("update sh v1.28")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "sh/src/subscription.py").read_bytes(), (REPO / "src/subscription.py").read_bytes())
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
         self.assertNotIn("SERVICE", result.stdout)
 
+    def test_atomic_script_switch_keeps_original_after_copy_or_exchange_failure(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import release
+        target = self.root / "sh"
+        old = (target / "operator-note").read_bytes()
+        original_inode = target.stat().st_ino
+        for stage in ("copytree", "exchange_dirs"):
+            with patch.object(shutil if stage == "copytree" else release, stage, side_effect=OSError("simulated")):
+                with self.assertRaises(OSError):
+                    release.switch_scripts(REPO, target)
+            self.assertEqual(target.stat().st_ino, original_inode)
+            self.assertEqual((target / "operator-note").read_bytes(), old)
+            self.assertFalse((target / "src").exists())
+            self.assertFalse(list(self.root.glob("sh-backup-*")))
+
+    def test_post_switch_check_failure_rolls_back_whole_directory(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import release
+        target = self.root / "sh"
+        inode = target.stat().st_ino
+        with patch.object(release, "check_copy", side_effect=[None, ValueError("damaged")]) as verify:
+            with self.assertRaises(ValueError):
+                release.switch_scripts(REPO, target)
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(target.stat().st_ino, inode)
+        self.assertEqual({p.name for p in target.iterdir()}, {"operator-note"})
+        self.assertFalse(list(self.root.glob("sh-backup-*")))
+
+    def test_script_upgrade_never_follows_operator_symlinks(self):
+        (self.root / "sh/src").symlink_to(self.root / "conf", target_is_directory=True)
+        self.package("sh")
+        result = self.run_update("update sh v1.28")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([p.name for p in (self.root / "conf").iterdir()], ["node.json"])
+        self.assertTrue((self.root / "sh/src").is_symlink())
+
+    def test_backups_reports_legacy_and_current_files_without_deleting(self):
+        self.package("sh")
+        result = self.run_update("update sh v1.28")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup, = self.root.glob("sh-backup-*")
+        self.assertEqual({p.name for p in backup.iterdir()}, {"operator-note"})
+        self.assertTrue(os.access(self.root / "sh/sing-box.sh", os.X_OK))
+        (self.root / ".sh-previous.123").mkdir()
+        (self.root / ".sh-previous.123" / "old").write_text("old")
+        (self.root / "bin/.program-previous.123").write_bytes(b"x" * 1048576)
+        (self.root / "bin/.program-previous.link").symlink_to(self.root / "config.json")
+        orig = {p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        result = self.run_update('is_sh_dir=$2; main backups')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("3 份备份", result.stdout)
+        self.assertIn("1.00 MiB", result.stdout)
+        self.assertNotIn("previous.link", result.stdout)
+        self.assertEqual(orig, {p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
     def test_wrong_script_checksum_preserves_existing_script(self):
         self.package("sh")
         self.checksum.write_text("0" * 64)
-        result = self.run_update("update sh v1.27")
+        result = self.run_update("update sh v1.28")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
         self.assertFalse((self.root / "sh/src").exists())
@@ -213,7 +270,7 @@ update core v9.99
 
     def test_changed_script_is_rejected_even_with_matching_release_checksums(self):
         self.package("sh", tamper=True)
-        result = self.run_update("update sh v1.27")
+        result = self.run_update("update sh v1.28")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("SERVICE", result.stdout)
         self.assertFalse((self.root / "sh/src").exists())
@@ -242,7 +299,7 @@ ufw() { touch "$is_core_dir/firewall-called"; exit 1; }
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = (self.root / "requests").read_text().splitlines()
         self.assertEqual(len(calls), 2)
-        self.assertTrue(all("/releases/download/v1.27/code.tar.gz" in call for call in calls))
+        self.assertTrue(all("/releases/download/v1.28/code.tar.gz" in call for call in calls))
         self.assertFalse((self.root / "firewall-called").exists())
         self.assertEqual((self.root / "sh/src/release.py").read_bytes(), (REPO / "src/release.py").read_bytes())
         self.assertTrue(list(self.root.glob("sh-backup-*")))

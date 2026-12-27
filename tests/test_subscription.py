@@ -80,6 +80,56 @@ class SubscriptionTests(unittest.TestCase):
             self.assertNotIn(sensitive, output.getvalue())
         self.assertEqual(before, {p: p.read_bytes() for p in Path(self.temp.name).rglob("*") if p.is_file()})
 
+    def health_with_good_https(self):
+        with patch.object(sub, "service_active", return_value=True), \
+                patch.object(sub, "observed_ip", return_value=PUBLIC_IP), \
+                patch.object(sub, "check_routes", return_value=(sub.time.time() + 48 * 3600, 4)), \
+                patch.object(sub, "create_subscription_context", return_value=Mock()), \
+                redirect_stdout(StringIO()) as output:
+            result = sub.health(self.args, self.settings)
+        self.assertNotIn(self.settings["token"], output.getvalue())
+        self.assertNotIn(PASSWORD, output.getvalue())
+        self.assertNotIn(PUBLIC_IP, output.getvalue())
+        return result, output.getvalue()
+
+    def test_health_counts_nodes_and_does_not_treat_four_empty_exports_as_success(self):
+        self.publish_private_fixture()
+        result, output = self.health_with_good_https()
+        self.assertEqual(result, 0)
+        for client, count in (("v2rayN", 10), ("Shadowrocket", 10), ("Mihomo", 11), ("sing-box", 12)):
+            self.assertIn(f"{client} 可导入节点 {count} 个", output)
+        for path in self.args.conf_dir.glob("*.json"):
+            path.unlink()
+        self.publish_private_fixture()
+        result, output = self.health_with_good_https()
+        self.assertEqual(result, 1)
+        self.assertIn("4/4", output)
+        self.assertIn("没有可导出", output)
+        self.assertIn("检查未通过", output)
+
+    def test_health_warns_when_only_some_client_formats_are_empty(self):
+        nodes, _ = sub.node_outbounds(self.args, self.settings)
+        limited = next(n for n in nodes if n.get("transport", {}).get("type") == "http")
+        with patch.object(sub, "node_outbounds", return_value=([limited], [])):
+            self.publish_private_fixture()
+            result, output = self.health_with_good_https()
+        self.assertEqual(result, 1)
+        self.assertIn("v2rayN 可导入节点 0 个", output)
+        self.assertIn("sing-box 可导入节点 1 个", output)
+        self.assertIn("协议兼容性", output)
+
+    def test_health_checks_runtime_nat_without_sync_or_repair(self):
+        self.publish_private_fixture()
+        with patch.object(sub.hy2_hopping, "configure", side_effect=AssertionError), \
+                patch.object(sub.hy2_hopping, "check_runtime", return_value=2) as check:
+            result, output = self.health_with_good_https()
+            self.assertEqual(result, 0)
+            self.assertIn("2 条运行中的 NAT 规则", output)
+            check.side_effect = sub.hy2_hopping.HoppingError("模拟 NAT 不匹配")
+            result, output = self.health_with_good_https()
+            self.assertEqual(result, 1)
+            self.assertIn("sb hy2-hop status", output)
+
     def test_health_does_not_accept_a_stale_export_after_certificate_change(self):
         self.publish_private_fixture()
         original = {p: p.read_bytes() for p in self.args.output_dir.iterdir()}

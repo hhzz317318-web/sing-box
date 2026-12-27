@@ -58,6 +58,66 @@ hy2_hopping_auto_setup() {
 }
 '''
 
+    def edit_fixture(self, operation, enabled):
+        # Invoke the real menu path with a fake UFW backend and a fixture tree.
+        script = r'''
+mkdir -p "$is_core_dir/bin" "$is_core_dir/hy2-hopping"
+touch "$is_core_dir/bin/tls.cer" "$is_core_dir/bin/tls.key"
+printf '*filter\nCOMMIT\n' >"$is_core_dir/before.rules"
+echo '{"inbounds":[{"type":"hysteria2","listen":"::","listen_port":30401,"users":[{"password":"kept"}],"tls":{"key_path":"test-key"}}]}' >"$is_conf_dir/Hysteria2-30401.json"
+echo '{"version":1,"applied":true,"nodes":{"Hysteria2-30401.json:0":{"file":"Hysteria2-30401.json","index":0,"port":30401,"start":42000,"end":44999,"enabled":ENABLED}}}' >"$is_hy2_hopping_state"
+get_ip() { ip=93.184.216.34; }
+get_uuid() { tmp_uuid=unused; }
+is_used_port=30401
+info() { if [[ ! $is_protocol ]]; then get info "$1"; fi; }
+hy2_hopping_run() {
+    "$test_python" -c '
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv.pop(1) + "/tests")
+from test_hy2_hopping import hop, FakeBackend
+with patch.object(hop, "UfwBackend", return_value=FakeBackend()), patch.object(hop.os, "geteuid", return_value=0):
+    sys.exit(hop.main())
+' "$is_sh_dir" --conf-dir "$is_conf_dir" --state-file "$is_hy2_hopping_state" --before-file "$is_core_dir/before.rules" "$@"
+}
+subscription_watch_begin change
+main change Hysteria2-30401 OPERATION || exit 1
+subscription_auto_refresh
+cat "$is_hy2_hopping_state"
+'''
+        return self.run_shell(script.replace("ENABLED", json.dumps(enabled)).replace("OPERATION", operation))
+
+    def test_menu_port_change_keeps_range_after_exit_hook(self):
+        result, files = self.edit_fixture("port 30402", True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Hysteria2-30401.json", files)
+        node = files["Hysteria2-30402.json"]["inbounds"][0]
+        self.assertEqual((node["listen_port"], node["users"][0]["password"]), (30402, "kept"))
+        self.assertEqual(node["tls"]["key_path"], "test-key")
+        self.assertIn('"Hysteria2-30402.json:0"', result.stdout)
+        self.assertIn('"start": 42000', result.stdout)
+        self.assertIn('"end": 44999', result.stdout)
+
+    def test_menu_password_change_keeps_hopping_disabled(self):
+        result, files = self.edit_fixture("passwd 'new password #42'", False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(files["Hysteria2-30401.json"]["inbounds"][0]["users"][0]["password"], "new password #42")
+        self.assertIn('"enabled": false', result.stdout)
+        self.assertIn('"start": 42000', result.stdout)
+
+    def test_shortcut_failure_does_not_retry_as_an_interactive_edit(self):
+        result, _ = self.run_shell(r'''
+change() {
+    if [[ $is_try_change ]]; then is_change_id=4; return 0; fi
+    [[ $# == 3 && $3 == "new password" ]] || { echo UNEXPECTED; return 0; }
+    echo DECLINED
+    return 1
+}
+main passwd existing "new password"
+''')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.strip(), "DECLINED")
+
     def test_new_hy2_gets_random_listener_then_allocates_after_save(self):
         result, files = self.run_shell(self.stub_generation() + "add hy2\n")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -12,8 +12,8 @@
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.27/install.sh &&
-  printf '%s  %s\n' 9e0da1391ce5afe88842b2538f68b5c2255cadbac00c0ac8429229ffca683768 "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.28/install.sh &&
+  printf '%s  %s\n' f297c1e8cb870de48a125faa524aed89a0ab3c1de8868d326733764c1a902348 "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script --no-subscription
 ) && sb hy2-hop setup
 ```
@@ -21,6 +21,12 @@
 升级本身不会自动为旧节点开启跳跃。新建 Hy2 节点会自动尝试配置跳跃。用户仍须自行配置目标 UDP 监听端口的 UFW 入站放行；脚本不会增加、删除或调整 UFW 放行清单，不执行 `ufw allow/deny/enable/disable`。云安全组或上游防火墙若过滤外部范围，需要由用户允许该 UDP 范围到达 VPS。
 
 需要已安装并启用的 UFW、`/etc/ufw/before.rules`、IPv4 `iptables` 和 `iptables-restore`。未启用 UFW 或没有该文件时，不自动安装、启用防火墙，只保存分配为待应用；此时订阅继续导出原单端口。准备好后再次执行 `sb hy2-hop setup`，沿用原分配。
+
+## 编辑节点与故障处理
+
+- 用脚本修改 Hy2 监听端口时，跳跃范围和启停状态会随节点文件名一起迁移。请手动核对新监听端口的 UFW 放行规则。只改密码时保留原范围，之前已关闭的跳跃不会被重新开启。
+- UFW 明确返回未启用时保留待应用的分配。若查询超时、命令失败、输出无法识别或已应用的规则文件丢失，停止同步并保留现有端口分配与运行规则。状态查询无法确认 UFW 时，`ufw_active` 显示为 `null`。
+- 先用 `sb hy2-hop status` 查看记录。修复 UFW 后可用 `sb hy2-hop sync` 按原分配重新同步。启用订阅时可用 `sb sub health` 只读核对跳跃状态与实际运行规则。
 
 ## 查看、指定节点与关闭
 

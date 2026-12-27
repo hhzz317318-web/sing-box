@@ -198,8 +198,16 @@ def verify(binary, directory):
         # Model a manual UFW reload leaving another copy in the builtin chain.
         backend.reload()
         assert run(["iptables", "-t", "nat", "-S", "PREROUTING"]).count("sb-hy2-") == 2
+        try:
+            hop.check_runtime(conf, backend)
+        except hop.HoppingError:
+            pass
+        else:
+            raise AssertionError("Health check missed a duplicate NAT rule")
+        assert run(["iptables", "-t", "nat", "-S", "PREROUTING"]).count("sb-hy2-") == 2
         assert hop.configure(args, "sync", backend) == state
         assert run(["iptables", "-t", "nat", "-S", "PREROUTING"]).count("sb-hy2-") == 1
+        assert hop.check_runtime(conf, backend) == 1
 
         server_config = directory / "server.json"
         server_config.write_text(json.dumps({"log": {"disabled": True}, "inbounds": [inbound],
@@ -256,6 +264,28 @@ def verify(binary, directory):
         assert users.read_text() == "ten operator-owned allow entries remain unchanged\n"
         assert before.read_text().endswith(original_before)
         assert hop.configure(args, "sync", backend) == state
+        # A second, disposable node exercises an edit through the kernel's NAT table.
+        other = conf / "Hysteria2-7301.json"
+        other.write_text(json.dumps({"inbounds": [dict(inbound, tag=other.name, listen_port=7301)]}))
+        args.node = other.name
+        second = hop.configure(args, "setup", backend)["nodes"][other.name + ":0"]
+        args.previous, args.node, args.listen_port = other.name, "Hysteria2-7302.json", 7302
+        changed = hop.configure(args, "edit", backend)
+        moved = changed["nodes"][args.node + ":0"]
+        assert moved == dict(second, file=args.node, port=7302)
+        assert hop.check_runtime(conf, backend) == 2
+        live = run(["iptables", "-t", "nat", "-S", "PREROUTING"])
+        assert "--to-ports 7302" in live and "--to-ports 7301" not in live
+        hop.configure(args, "disable", backend)
+        args.previous = args.node
+        changed = hop.configure(args, "edit", backend, password="rotated-test-credential")
+        assert changed["nodes"][args.node + ":0"] == dict(moved, enabled=False)
+        assert hop.check_runtime(conf, backend) == 1
+        assert run(["iptables", "-S", "INPUT"]) == original_filter
+        assert node.read_bytes() == original_node
+        (conf / args.node).unlink()
+        args.node = None
+        assert hop.configure(args, "sync", backend) == state
         backend.enabled = False
         disabled = hop.configure(args, "disable", backend)
         assert not hop.nat_rules(disabled)
@@ -263,7 +293,8 @@ def verify(binary, directory):
         assert run(["iptables", "-S", "INPUT"]) == original_filter
         print(json.dumps({"result": "passed", "range_size": 3000, "observed_external_udp_ports": sorted(incoming),
                           "exported_spki_pin": True, "unchanged_input_rules": 10, "unchanged_existing_node_and_key": True,
-                          "noflush_reload_deduplicated": True, "inactive_ufw_disable_clears_nat": True,
+                          "edited_range_preserved": True, "disabled_edit_stays_disabled": True,
+                          "read_only_nat_check": True, "noflush_reload_deduplicated": True, "inactive_ufw_disable_clears_nat": True,
                           "peer": json.loads(output.strip()), "isolation": "two disposable network namespaces"}))
     finally:
         done.set()
