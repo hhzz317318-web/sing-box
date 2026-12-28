@@ -89,8 +89,7 @@ class ProbeTests(unittest.TestCase):
                 self.assertNotIn(address, other)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "Linux directory exchange and flock")
-class GateTests(unittest.TestCase):
+class GateFixture(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -141,6 +140,139 @@ class GateTests(unittest.TestCase):
             self.assertNotIn(secret, self.log.getvalue())
         self.assertNotIn("健康门通过", self.log.getvalue())
 
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux executable replacement and flock")
+class CoreGateTests(GateFixture):
+    def setUp(self):
+        super().setUp()
+        self.binary = self.args.root / "bin/sing-box"
+        self.binary.write_bytes(b"old")
+        self.binary.chmod(0o750)
+        self.inode = self.binary.stat().st_ino
+        self.candidate = self.args.root / "candidate"
+        self.candidate.write_bytes(b'#!/bin/sh\n'
+                                   b'if [ "$1" = version ]; then echo "sing-box version 9.99"; exit 0; fi\n'
+                                   b'[ "$1" = check ] && [ "$2" = -c ] && [ -f "$3" ] && '
+                                   b'[ "$4" = -C ] && [ -d "$5" ]\n')
+        (self.args.root / "config.json").write_text("{}")
+        self.inputs = gate.snapshot(gate.protected_files(self.args))
+        self.restarts = []
+        restart = patch.object(gate, "restart_core", side_effect=self.restart)
+        self.addCleanup(restart.stop)
+        restart.start()
+
+    def restart(self, system):
+        self.restarts.append("old" if self.binary.stat().st_ino == self.inode else "new")
+
+    def run_core(self):
+        with patch.object(gate.sub, "output_publication", side_effect=AssertionError("unexpected refresh")):
+            return gate.upgrade_core(self.candidate, self.args, "v9.99")
+
+    def assert_original(self, restarts):
+        self.assertEqual(self.restarts, restarts)
+        self.assertEqual(self.binary.stat().st_ino, self.inode)
+        self.assertEqual(self.binary.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(self.binary.read_bytes(), b"old")
+        self.assertFalse(list(self.binary.parent.glob(".program-*")))
+        self.check_restored()
+
+    def test_success_preserves_original_binary_and_published_subscription(self):
+        old = self.run_core()
+        self.assertEqual(self.restarts, ["new"])
+        self.assertEqual(self.routes.call_count, 2)
+        self.assertEqual(self.live.call_count, 2)
+        self.assertEqual(self.binary.read_bytes(), self.candidate.read_bytes())
+        self.assertEqual(old.stat().st_ino, self.inode)
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertEqual(os.readlink(self.args.output_dir), self.old_link)
+        self.assertEqual(gate.snapshot(gate.publication_files(self.args)), self.published)
+        self.assertEqual(gate.snapshot(gate.protected_files(self.args)), self.inputs)
+        self.assertIn("内核升级健康门通过", self.log.getvalue())
+
+    def test_preexisting_error_or_upgrade_lock_never_restarts(self):
+        with gate.upgrade_locks(self.args), self.assertRaisesRegex(gate.GateError, "正在运行"):
+            self.run_core()
+        self.routes.return_value = (None, 0)
+        with self.assertRaisesRegex(gate.GateError, "sb sub health"):
+            self.run_core()
+        self.assertEqual(self.routes.call_count, 2)
+        self.assertFalse(list(self.args.root.glob("upgrade-data-*")))
+        self.assert_original([])
+
+    def test_failed_atomic_switch_leaves_original_running(self):
+        with patch.object(gate.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaisesRegex(gate.GateError, "内核未切换"):
+                self.run_core()
+        self.assert_original([])
+
+    def test_transient_https_error_only_retries_read_only_checks(self):
+        self.routes.side_effect = [self.good, (None, 0), self.good]
+        self.run_core()
+        self.assertEqual(self.routes.call_count, 3)
+        self.assertEqual(self.restarts, ["new"])
+
+    def test_persistent_https_failure_restores_and_rechecks_original(self):
+        self.routes.side_effect = [self.good, (None, 0), (None, 0), self.good]
+        with self.assertRaisesRegex(gate.GateError, "已回滚到原版本，复检通过"):
+            self.run_core()
+        self.assertEqual(self.routes.call_count, 4)
+        self.assert_original(["new", "old"])
+
+    def test_missing_listener_nat_or_firewall_drift_each_trigger_rollback(self):
+        for probe, bad in ((self.live, set()), (self.firewall, b"changed"),
+                           (self.nat, gate.hy2_hopping.HoppingError("nat"))):
+            with self.subTest(probe=probe):
+                self.restarts.clear()
+                probe.side_effect = [probe.return_value, bad, bad, probe.return_value]
+                with self.assertRaisesRegex(gate.GateError, "已回滚到原版本，复检通过"):
+                    self.run_core()
+                probe.side_effect = None
+                self.assert_original(["new", "old"])
+
+    def test_interrupt_after_switch_restores_the_original(self):
+        self.live.side_effect = [self.live.return_value, KeyboardInterrupt(), self.live.return_value]
+        with self.assertRaisesRegex(gate.GateError, "已回滚到原版本，复检通过"):
+            self.run_core()
+        self.assert_original(["new", "old"])
+
+    def test_failed_recovery_is_not_reported_as_success(self):
+        self.routes.side_effect = [self.good] + [(None, 0)] * 4
+        with self.assertRaisesRegex(gate.GateError, "内核回滚复检失败.*upgrade-data-"):
+            self.run_core()
+        self.assertEqual(self.routes.call_count, 5)
+        self.assert_original(["new", "old"])
+
+    def test_failed_restore_retains_old_executable_for_manual_recovery(self):
+        replace = os.replace
+        def fail_restore(source, dest):
+            if source.name.startswith(".program-previous."):
+                raise OSError("restore")
+            replace(source, dest)
+        self.routes.side_effect = [self.good, (None, 0), (None, 0)]
+        with patch.object(gate.os, "replace", side_effect=fail_restore):
+            with self.assertRaisesRegex(gate.GateError, r"回滚复检失败.*\.program-previous\."):
+                self.run_core()
+        backup, = self.binary.parent.glob(".program-previous.*")
+        self.assertEqual(backup.stat().st_ino, self.inode)
+        self.assertEqual(self.restarts, ["new"])
+        self.assertNotIn("健康门通过", self.log.getvalue())
+
+    def test_concurrent_external_edit_is_never_overwritten(self):
+        rules = self.args.ufw_dir / "user.rules"
+        def edit(system):
+            self.restart(system)
+            rules.write_bytes(b"operator SSH rule")
+        with patch.object(gate, "restart_core", side_effect=edit):
+            with self.assertRaisesRegex(gate.GateError, "回滚复检失败.*UFW"):
+                self.run_core()
+        self.assertEqual(self.binary.stat().st_ino, self.inode)
+        self.assertEqual(self.restarts, ["new", "old"])
+        self.assertEqual(rules.read_bytes(), b"operator SSH rule")
+        self.assertNotIn("健康门通过", self.log.getvalue())
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux directory exchange and flock")
+class GateTests(GateFixture):
     def test_success_refreshes_once_and_keeps_private_backup(self):
         old = gate.upgrade(ROOT, self.args)
         self.assertEqual(old.stat().st_ino, self.old_inode)

@@ -1649,7 +1649,8 @@ update() {
         is_new_ver=$latest_ver
     fi
     download "$is_update_name" "$is_new_ver" || return 1
-    if [[ $is_update_name != sh ]] && ! update_restart_service "$is_update_name"; then
+    # Script and core updates already completed their own health gates.
+    if [[ $is_update_name == caddy ]] && ! update_restart_service "$is_update_name"; then
         warn "新程序启动失败，正在恢复旧程序；节点配置未修改"
         if ! download_restore; then
             warn "自动恢复失败，请使用保留的备份检查服务"

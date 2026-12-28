@@ -22,6 +22,7 @@ USER_RULES = "*filter\n:ufw-user-input - [0:0]\n" + "".join(
 
 class FakeBackend:
     def __init__(self, active=True, fail_validate=False, fail_reload=False, fail_verify=False):
+        self.v6 = None
         self.enabled = active
         self.fail_validate = fail_validate
         self.fail_reload = fail_reload
@@ -30,6 +31,9 @@ class FakeBackend:
         self.validations = []
         self.verifications = []
         self.applied_rules = []
+
+    def ipv6(self):
+        return self.v6
 
     def active(self):
         return self.enabled
@@ -277,12 +281,182 @@ class HoppingTests(unittest.TestCase):
         self.assertEqual(after["port"], 2000)
         self.assertEqual(self.node.read_bytes(), expected)
 
-    def test_ipv6_and_domain_exports_remain_single_port(self):
+    def test_ipv4_only_rules_leave_ipv6_and_domains_on_single_port(self):
         state = self.setup()
         self.assertIsNotNone(hop.client_range(state, self.node.name, 0, 30251, "93.184.216.34"))
         for address in ("2606:4700::1111", "example.com"):
             self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, address))
         self.assertIsNone(hop.client_range(state, self.node.name, 0, 30252, "93.184.216.34"))
+
+    def dual(self):
+        self.before6 = self.before.with_name("before6.rules")
+        self.before6.write_bytes(FILTER.encode())
+        users = self.before.with_name("user6.rules")
+        users.write_bytes(USER_RULES.encode())
+        self.addCleanup(lambda: self.assertEqual(users.read_bytes(), USER_RULES.encode()))
+        backend = FakeBackend()
+        backend.v6 = FakeBackend()
+        return backend
+
+    def test_dual_stack_one_allocation_one_reload_and_readonly_checks(self):
+        backend = self.dual()
+        state = self.setup(backend)
+        self.assertTrue(state["applied"] and state["applied6"])
+        self.assertEqual(hop.nat_rules(state), hop.nat_rules(state, 6))
+        self.assertEqual(backend.applied_rules, backend.v6.applied_rules)
+        self.assertEqual(backend.reloads, 1)
+        self.assertEqual(backend.v6.reloads, 0)
+        self.assertEqual(self.before.read_text(), self.before6.read_text())
+        self.assertEqual(hop.check_runtime(self.conf, backend), 2)
+        self.assertEqual(hop.configure(self.args, "sync", backend), state)
+        self.assertEqual(backend.reloads, 1)
+        ipv4 = hop.client_range(state, self.node.name, 0, 30251, "93.184.216.34")
+        self.assertTrue(ipv4)
+        self.assertEqual(hop.client_range(state, self.node.name, 0, 30251, "2606:4700::1111"), ipv4)
+        for server in ("example.com", "::ffff:93.184.216.34", "fe80::1%eth0"):
+            self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, server))
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+        backend.v6.verify = lambda rules: (_ for _ in ()).throw(hop.HoppingError("missing IPv6"))
+        with self.assertRaisesRegex(hop.HoppingError, "IPv6"):
+            hop.check_runtime(self.conf, backend)
+        self.assertEqual(backend.reloads, 1)
+
+    def test_legacy_upgrade_defers_ipv6_until_sync_and_never_reallocates(self):
+        state = self.setup()
+        item = state["nodes"][self.node.name + ":0"]
+        item.pop("ipv6", None)
+        self.args.state_file.write_text(json.dumps(state))
+        original = self.before.read_bytes()
+        backend = self.dual()
+        self.assertEqual(hop.check_runtime(self.conf, backend), 1)
+        self.assertEqual(backend.v6.verifications, [])
+        self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, "2606:4700::1111"))
+        with patch.object(hop, "allocate_range", side_effect=AssertionError):
+            active = hop.configure(self.args, "sync", backend)
+        self.assertEqual(self.before.read_bytes(), original)
+        self.assertEqual(active["nodes"][self.node.name + ":0"], dict(item, ipv6=True))
+        self.assertTrue(active["applied6"])
+        self.assertEqual(hop.check_runtime(self.conf, backend), 2)
+        argv = [sys.executable, str(Path(hop.__file__)), "--conf-dir", str(self.conf), "--state-file", str(self.args.state_file),
+                "uri", self.node.name, "--listen-port", "30251", "--server", "2606:4700::1111"]
+        output = subprocess.run(argv, check=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(output.stdout.strip(), f"mport={item['start']}-{item['end']}")
+
+    def test_ipv4_specific_listener_has_no_ipv6_rule_in_mixed_installation(self):
+        backend = self.dual()
+        v4 = self.save_node("v4.json", 8080)
+        v4.write_text(v4.read_text().replace('"::"', '"0.0.0.0"'))
+        state = self.setup(backend)
+        self.assertEqual(hop.check_runtime(self.conf, backend), 3)
+        self.assertIn("--to-ports 8080", self.before.read_text())
+        self.assertNotIn("--to-ports 8080", self.before6.read_text())
+        self.assertIsNone(hop.client_range(state, v4.name, 0, 8080, "2606:4700::1111"))
+        self.assertIsNotNone(hop.client_range(state, v4.name, 0, 8080, "93.184.216.34"))
+        self.node.write_text(self.node.read_text().replace('"::"', '"0.0.0.0"'))
+        with self.assertRaisesRegex(hop.HoppingError, "IPv6"):
+            hop.check_runtime(self.conf, backend)
+        hop.configure(self.args, "sync", backend)
+        self.assertEqual(self.before6.read_text(), FILTER)
+
+    def test_ipv6_only_file_does_not_advertise_ipv4(self):
+        backend = self.dual()
+        self.before.unlink()
+        try:
+            state = self.setup(backend)
+            self.assertFalse(state["applied"])
+            self.assertTrue(state["applied6"])
+            self.assertEqual(hop.check_runtime(self.conf, backend), 1)
+            self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, "93.184.216.34"))
+            self.assertIsNotNone(hop.client_range(state, self.node.name, 0, 30251, "2606:4700::1111"))
+            self.assertFalse(self.before.exists())
+        finally:
+            self.before.write_text(FILTER)
+
+    def test_unavailable_ipv6_falls_back_and_inactive_ufw_never_exports(self):
+        backend = self.dual()
+        ipv6 = backend.v6
+        backend.v6 = None
+        state = self.setup(backend)
+        self.assertTrue(state["applied"])
+        self.assertFalse(state.get("applied6"))
+        self.assertEqual(self.before6.read_text(), FILTER)
+        backend.v6 = ipv6
+        backend.enabled = False
+        state = self.setup(backend)
+        self.assertFalse(state["applied6"])
+        self.assertIsNone(hop.client_range(state, self.node.name, 0, 30251, "2606:4700::1111"))
+        self.assertIn("--to-ports 30251", self.before6.read_text())
+        backend.enabled = True
+        self.assertTrue(hop.configure(self.args, "sync", backend)["applied6"])
+        backend.enabled = False
+        hop.configure(self.args, "disable", backend)
+        self.assertEqual(self.before6.read_text(), FILTER)
+        self.assertEqual(ipv6.applied_rules[-1], [])
+
+    def test_ipv6_operator_rules_excluded_and_existing_conflict_fails_before_reload(self):
+        backend = self.dual()
+        custom = ("*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp --dport 10000:40000 "
+                  "-j REDIRECT --to-ports 9000\nCOMMIT\n" + FILTER)
+        self.before6.write_text(custom)
+        state = self.setup(backend)
+        self.assertGreater(state["nodes"][self.node.name + ":0"]["start"], 40000)
+        self.assertEqual(hop.update_nat(self.before6.read_text(), []), custom)
+        self.before6.write_text(self.before6.read_text().replace("10000:40000", "10000:65535"))
+        snapshot = [p.read_bytes() for p in (self.before, self.before6, self.args.state_file)]
+        with self.assertRaisesRegex(hop.HoppingError, "IPv6"):
+            hop.configure(self.args, "sync", backend)
+        self.assertEqual(snapshot, [p.read_bytes() for p in (self.before, self.before6, self.args.state_file)])
+        self.assertEqual(backend.reloads, 1)
+
+    def test_ipv6_validation_or_apply_failure_restores_both_families(self):
+        backend = self.dual()
+        backend.v6.fail_validate = True
+        with self.assertRaises(hop.HoppingError):
+            self.setup(backend)
+        self.assertEqual(backend.reloads, 0)
+        self.assertFalse(self.args.state_file.exists())
+        self.assertEqual(self.before.read_text(), FILTER)
+        self.assertEqual(self.before6.read_text(), FILTER)
+        backend.v6.fail_validate = False
+        state = self.setup(backend)
+        before = [p.read_bytes() for p in (self.before, self.before6, self.args.state_file)]
+        self.args.previous, self.args.node, self.args.listen_port = self.node.name, "new.json", 2000
+        backend.v6.verifications.clear()
+        backend.v6.fail_verify = True
+        with self.assertRaises(hop.HoppingError):
+            hop.configure(self.args, "edit", backend)
+        self.assertEqual(backend.reloads, 3)
+        self.assertEqual(backend.applied_rules[-1], hop.nat_rules(state))
+        self.assertEqual(backend.v6.applied_rules[-1], hop.nat_rules(state, 6))
+        self.assertEqual(before, [p.read_bytes() for p in (self.before, self.before6, self.args.state_file)])
+        self.assertEqual(self.node.read_bytes(), self.original_node)
+        self.assertFalse((self.conf / self.args.node).exists())
+
+    def test_lost_ipv6_file_and_backend_block_downgrade(self):
+        backend = self.dual()
+        old = self.setup(backend)
+        original = self.before.read_bytes()
+        backend.v6 = None
+        with self.assertRaisesRegex(hop.HoppingError, "IPv6"):
+            hop.configure(self.args, "sync", backend)
+        with self.assertRaisesRegex(hop.HoppingError, "IPv6"):
+            hop.check_runtime(self.conf, backend)
+        self.before6.unlink()
+        with self.assertRaisesRegex(hop.HoppingError, "before6.rules"):
+            hop.configure(self.args, "sync", backend)
+        self.assertEqual(original, self.before.read_bytes())
+        self.assertEqual(hop.read_state(self.args.state_file), old)
+        self.assertEqual(backend.reloads, 1)
+
+    def test_invalid_ipv6_flags_rejected(self):
+        state = self.setup(self.dual())
+        for bad in ("yes", 1, None):
+            for obj, key in ((state, "applied6"), (next(iter(state["nodes"].values())), "ipv6")):
+                obj[key] = bad
+                self.args.state_file.write_text(json.dumps(state))
+                with self.assertRaises(hop.HoppingError):
+                    hop.read_state(self.args.state_file)
+                obj[key] = True
 
     def test_bad_state_never_causes_fresh_random_allocation(self):
         self.args.state_file.parent.mkdir()
@@ -292,7 +466,7 @@ class HoppingTests(unittest.TestCase):
         self.assertEqual(self.before.read_text(), FILTER)
         self.assertEqual(self.node.read_bytes(), self.original_node)
 
-    def test_direct_uri_requires_matching_listener_and_ipv4(self):
+    def test_direct_uri_requires_matching_listener_and_applied_family(self):
         state = self.setup()
         expected = next(iter(state["nodes"].values()))
         command = [sys.executable, str(Path(hop.__file__)), "--state-file", str(self.args.state_file),

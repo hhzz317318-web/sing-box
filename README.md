@@ -1,14 +1,16 @@
-# 一键升级至 v1.29（保留现有节点和 UFW 放行规则）
+# 一键升级至 v1.30（保留现有节点和 UFW 放行规则）
 
-**从本 fork v1.25、v1.28 等旧版本首次升级**，请在 VPS 的 root Bash 终端执行下面一行。它会校验并运行 v1.29 安装器，预检通过后备份、升级、刷新已启用的订阅并复检。若有直连自签名节点，请先确认 sing-box 客户端为 1.13+。
+> 以下命令仅适用于已签名并锁定的 [v1.30 正式包](https://github.com/hhzz317318-web/sing-box/releases/tag/v1.30)。发布前请使用 [v1.29 说明](https://github.com/hhzz317318-web/sing-box/blob/v1.29/README.md)。
+
+**从 v1.29 及更早版本首次升级**，请通过可信渠道核对下方安装器的 SHA-256 后，在 VPS 的 root Bash 终端执行这一行。安装器用内置公钥验证 Minisign 签名，核对包摘要及 GitHub 不可变发布状态，再预检、备份、升级、刷新已启用的订阅并复检。若有直连自签名节点，请先确认 sing-box 客户端为 1.13+。
 
 ```bash
-(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh) && sha256sum -c <(echo '22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f  -') <<<"$s" && bash -c "$s" sb-install --upgrade-script --no-subscription)
+(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.30/install.sh) && sha256sum -c <(echo 'ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14  -') <<<"$s" && bash -c "$s" sb-install --upgrade-script --no-subscription)
 ```
 
-保留节点配置、密钥、订阅地址和 Hy2 跳跃范围。不会更新内核、修改 UFW 放行规则或重载 UFW。升级后在客户端刷新原订阅即可，无需重新导入或执行 `sb hy2-hop setup`。
+保留节点配置、密钥、订阅地址和 Hy2 跳跃范围。不会更新内核、修改 UFW 放行规则或重载 UFW。升级后在客户端刷新原订阅即可，无需重新导入。要为已有 IPv4 跳跃节点补齐 IPv6 规则，见下方 [Hy2 端口跳跃](docs/hy2-hopping.md)。
 
-- 旧版的 `sb update sh` 由旧脚本执行，首次升级要使用上面的命令才能获得健康门保护。从 v1.29 起，后续脚本升级用 `sb update sh` 即可，无需再追加刷新命令。
+- v1.29 的 `sb update sh` 无法验证新签名。首次使用上面的命令，后续用 `sb update sh` 即可，无需额外刷新。
 - 升级中请暂停其他节点和防火墙操作。关键检查复查仍失败时，脚本会自动回滚并复检。若提示复检失败，请保留备份并按[健康门说明](docs/subscription.md#脚本升级与备份)排查。
 
 # 一键安装（无需域名）
@@ -16,13 +18,24 @@
 **全新 VPS** 先在防火墙和安全组放行 **TCP 80、443**，再在 root 的 **Bash** 终端执行下面一行。需有 `wget` 和 `sha256sum`，请完整复制，保留校验值后的两个空格。
 
 ```bash
-(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh) && sha256sum -c <(echo '22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f  -') <<<"$s" && bash -c "$s")
+(s=$(wget -O- https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.30/install.sh) && sha256sum -c <(echo 'ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14  -') <<<"$s" && bash -c "$s")
 ```
 
 校验通过后安装依赖、sing-box 和 Caddy，自动识别公网 IP，申请并续期 HTTPS 证书。首次签发最多等待 180 秒。按输出放行节点端口，用 `sb sub urls` 查看四类客户端的订阅链接。
 
 - 已有 233boy 脚本、旧域名订阅或首次开启 HTTPS 订阅，请用[保留节点的迁移命令](docs/subscription.md#迁移已有的-233boy-脚本)。
 - 需要指定 IP、跳过订阅或使用非 Bash 终端时，见[完整安装命令](docs/subscription.md#全新安装)。依赖检查报错时，见[排查步骤](docs/subscription.md#安装时报订阅依赖检查失败)。
+
+## v1.30 内核更新
+
+安装 v1.30 管理脚本后，运行 `sb update core` 可单独更新到上游最新正式版。更新会短暂中断连接，请避开业务高峰。脚本先检查现有服务和新内核的配置兼容性，切换后重启 sing-box，核对实际 TCP/UDP 入站和已启用的订阅。关键检查复查仍失败时，自动换回旧内核并复检。
+
+更新内核不会重新发布订阅、改动节点、调整 Hy2 跳跃范围或重载 UFW。[查看检查项目和备份位置](docs/subscription.md#内核升级与回滚)
+
+## v1.30 发布签名
+
+- 管理脚本包由维护者离线签名。安装与升级先验签，缺少签名、公钥不匹配、版本不符均停止。在线还会检查发布已锁定，遇到 GitHub API 限流可稍后重试。核对完成后沿用 v1.29 健康门及自动回滚。
+- 首次安装或从旧版迁移，安装器摘要是信任起点。可通过独立渠道核对摘要及发布公钥。没有系统 Minisign 时，在线命令临时使用固定摘要的官方验证工具。[使用本地签名包](docs/subscription.md#使用-release-安装包)
 
 ## v1.29 升级健康门与证书校验
 
@@ -40,8 +53,8 @@
 
 ## 安装与订阅安全
 
-- 安装入口和脚本包固定为 `v1.29`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
-- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端和内核，详见[证书与下载校验说明](docs/subscription.md#v129-安全说明)。
+- 安装入口和脚本包固定为 `v1.30`。复制时请保留整个命令块，安装器和下载的程序均先校验再执行。校验失败会停止，原管理脚本和节点配置保持不变。
+- 直连自签名 TLS 节点在 sing-box 订阅中固定证书公钥，在 Mihomo 订阅中固定证书指纹。**使用此类节点的 sing-box 客户端请先升级至 1.13 或更高版本。** 分享链接能否执行指纹校验取决于客户端和内核，详见[证书与下载校验说明](docs/subscription.md#v130-安全说明)。
 - 请把订阅链接当作全部节点的密码保管。链接泄露时，先用 `sb sub reset-token` 撤销旧链接，再更换已泄露的节点密码或 UUID。升级不会自动重置这些凭据。
 - 运行 `sb sub health` 可检查 Caddy、凭据文件权限、HTTPS 证书剩余时间、出口 IP 和四类订阅内容。检查只在调用时运行，不写配置、不重启服务、不输出链接或令牌。出口 IP 查询会访问 Cloudflare 或 ipify，订阅检查只连接本机。
 
@@ -56,26 +69,25 @@
 - 订阅和 Hy2 跳跃共用带注释的 JSON 解析逻辑。同步与回滚共用 NAT 规则应用和核验流程，仍只管理脚本标记的规则。
 - 简单条件判断改用 Bash 内置功能，减少外部命令调用。修复系统缺少 `shuf` 时脚本可能卡住的问题。
 
-# Hy2 端口跳跃（仅 IPv4）
+# Hy2 端口跳跃（IPv4 / IPv6）
 
-新建 Hy2 节点时，随机分配并保存**监听端口**和**连续 3000 个外部 UDP 端口**。每个节点只维护一条 IPv4 NAT 重定向规则，所有范围端口最终进入同一个 Hy2 监听端口；不会增加 sing-box 监听端口或进程。
+新建 Hy2 节点时，脚本为节点分配一个监听端口和连续 **3000 个外部 UDP 端口**。双栈节点的 IPv4 和 IPv6 共用一个范围，各用一条 NAT 规则转到同一监听端口。
 
-已有 Hy2 节点升级后仍使用原监听端口。**首次启用跳跃或应用待生效的分配时**，执行下面两条命令。`setup` 会为尚未分配范围的节点分配端口，并刷新已开启的订阅。`status` 用于查看结果。
+**已启用 IPv4 跳跃的旧节点**升级后仍保留原配置。要让 IPv6 也使用原范围，请在 v1.30 上执行以下命令。同步会更新受管 NAT 规则，按需重载 UFW 并刷新已开启的订阅。关闭过的节点保持关闭。
 
 ```bash
-sb hy2-hop setup
-sb hy2-hop status
+sb hy2-hop sync && sb hy2-hop status
 ```
 
-`setup` 会修改 `/etc/ufw/before.rules` 中本脚本管理的 NAT 部分，并在 UFW 已启用时重载、核验；重复执行沿用已保存范围。**UFW 放行规则由你自行配置**：脚本不执行 `ufw allow/deny`，不改 `user.rules` 或 `before6.rules`，也不启用防火墙。请自行保证目标监听端口的 UDP 入站可达；如有云安全组，外部 UDP 范围也需允许到达 VPS。
+首次分配或重新启用跳跃时，运行 `sb hy2-hop setup`。IPv6 需要节点监听 `::`，UFW 开启 IPv6 并支持 `ip6tables` NAT。状态中的 `applied` 对应 IPv4，`applied6` 对应 IPv6。IPv6 未应用时，IPv6 订阅仍用单端口。客户端更新原订阅即可，无需重新导入。
 
-UFW 未启用或缺少 `before.rules` 时只保存待应用的分配，订阅继续使用原单端口；准备好后再次执行 `sb hy2-hop setup`。IPv6 或域名地址的节点导出保持单端口。范围、关闭方法和客户端兼容性见 [Hy2 端口跳跃说明](docs/hy2-hopping.md)。
+脚本只管理 `/etc/ufw/before.rules` 和 `/etc/ufw/before6.rules` 中带标记的 NAT 规则，不改 UFW 放行清单，不启用防火墙。请分别核对两种地址的 UDP 监听端口放行和云安全组范围。详见 [Hy2 端口跳跃说明](docs/hy2-hopping.md)。
 
 # 本仓库扩展
 
 基于 233boy/sing-box，增加同一台 VPS 的本机节点聚合订阅，面向 v2rayN、Shadowrocket、Clash Verge/Mihomo 和 sing-box。
 
-支持原节点菜单、本机生成、HTTPS 令牌链接、节点变更刷新、保留现有节点的脚本迁移，以及 Hy2 IPv4 端口跳跃。
+支持原节点菜单、本机生成、HTTPS 令牌链接、节点变更刷新、保留现有节点的脚本迁移，以及 Hy2 IPv4/IPv6 端口跳跃。
 安装、使用、协议限制和验证方式见 [本机订阅说明](docs/subscription.md)。原作者署名与 GPL-3.0 许可证保留。
 
 # 介绍

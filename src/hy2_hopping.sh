@@ -1,4 +1,4 @@
-# Hy2 IPv4 NAT management. UFW allow/deny rules are deliberately operator-owned.
+# Hy2 IPv4/IPv6 NAT management. UFW allow/deny rules are deliberately operator-owned.
 is_hy2_hopping_state=$is_core_dir/hy2-hopping/state.json
 
 hy2_hopping_run() {

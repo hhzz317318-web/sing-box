@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      signature_b64:
+        description: "Base64 of code.tar.gz.minisig (offline Ed25519 signature only)"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -27,6 +32,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Install pinned Minisign for CI
+        run: |
+          mkdir -p "$RUNNER_TEMP/minisign"
+          curl -fsSL --retry 3 https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz -o "$RUNNER_TEMP/ms.tar.gz"
+          echo "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  $RUNNER_TEMP/ms.tar.gz" | sha256sum -c -
+          tar -xOzf "$RUNNER_TEMP/ms.tar.gz" minisign-linux/x86_64/minisign > "$RUNNER_TEMP/minisign/minisign"
+          chmod 700 "$RUNNER_TEMP/minisign/minisign"
+          echo "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
       - name: Check shell syntax
         run: |
           for script in install.sh sing-box.sh src/*.sh; do
@@ -39,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python tests/verify_native.py --download-tools
-      - name: Verify Hy2 hopping through IPv4 NAT in isolated networks
+      - name: Verify Hy2 hopping through IPv4 and IPv6 NAT in isolated networks
         if: matrix.python == '3.12'
         run: |
           test_python=$(command -v python)
@@ -48,23 +61,29 @@ jobs:
 
   release:
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'hhzz317318-web/sing-box'
+    concurrency: signed-release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Package and publish a new script version
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Minisign for CI
+        run: |
+          mkdir -p "$RUNNER_TEMP/minisign"
+          curl -fsSL --retry 3 https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz -o "$RUNNER_TEMP/ms.tar.gz"
+          echo "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  $RUNNER_TEMP/ms.tar.gz" | sha256sum -c -
+          tar -xOzf "$RUNNER_TEMP/ms.tar.gz" minisign-linux/x86_64/minisign > "$RUNNER_TEMP/minisign/minisign"
+          chmod 700 "$RUNNER_TEMP/minisign/minisign"
+          echo "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
+      - name: Verify offline signature and publish an immutable release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -n 's/^is_sh_ver=//p' sing-box.sh)
-          [[ "$version" =~ ^v[0-9]+\.[0-9]+$ ]]
-          if gh release view "$version" >/dev/null 2>&1; then
-            echo "Version already published; bump is_sh_ver to publish changes."
-            exit 0
-          fi
-          tar --owner=0 --group=0 -czf code.tar.gz install.sh sing-box.sh src LICENSE README.md docs
-          sha256sum code.tar.gz > code.tar.gz.sha256
-          gh release create "$version" code.tar.gz code.tar.gz.sha256 \
-            --target "$GITHUB_SHA" --title "$version" --notes-file docs/release-notes.md
+          IMMUTABILITY_READ_TOKEN: ${{ secrets.IMMUTABILITY_READ_TOKEN }}
+          SIGNATURE_B64: ${{ inputs.signature_b64 }}
+        run: python -B scripts/publish_release.py

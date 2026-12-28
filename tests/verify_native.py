@@ -323,9 +323,9 @@ def verify(binaries, root):
     hy2_port = json.loads(hy2_file.read_text(encoding="utf-8"))["inbounds"][0]["listen_port"]
     state_file = args.conf_dir.parent / "hy2-hopping/state.json"
     state_file.parent.mkdir()
-    state_file.write_text(json.dumps({"version": 1, "applied": True, "nodes": {"Hysteria2.json:0": {
+    state_file.write_text(json.dumps({"version": 1, "applied": True, "applied6": True, "nodes": {"Hysteria2.json:0": {
         "file": "Hysteria2.json", "index": 0, "port": hy2_port,
-        "start": 42000, "end": 44999, "enabled": True}}}), encoding="utf-8")
+        "start": 42000, "end": 44999, "enabled": True, "ipv6": True}}}), encoding="utf-8")
     outputs, report = sub.render(args, settings)
     sub.write_outputs(args, settings, outputs, report)
     environment = dict(os.environ, XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"))
@@ -363,13 +363,20 @@ def verify(binaries, root):
         assert get("/sub/" + settings["token"] + "/v2rayn.txt")[0] == 404
         assert get("/sub/" + rotated["token"] + "/v2rayn.txt")[0] == 200
     ipv6 = dict(settings, server="2606:4700:4700::1111")
+    ipv6_outputs, ipv6_report = sub.render(args, ipv6)
+    sub.write_outputs(args, ipv6, ipv6_outputs, ipv6_report)
+    hy2 = next(n for n in json.loads(ipv6_outputs["sing-box.json"])["outbounds"] if n["type"] == "hysteria2")
+    assert hy2["server"] == ipv6["server"] and hy2["server_ports"] == ["42000:44999"]
+    for command in ([sing_box, "check", "-c", args.output_dir / "sing-box.json"],
+                    [mihomo, "-t", "-d", root / "mihomo-data", "-f", args.output_dir / "mihomo.yaml"]):
+        run(command, environment)
     with running_caddy(caddy, root, sub.caddy_site(args, ipv6), ipv6, environment) as (get, local, context):
         assert sub.check_routes(args, local, context)[1] == 4
         assert get("/sub/" + ipv6["token"] + "/v2rayn.txt")[0] == 200
     return {"sing-box": run([sing_box, "version"], environment).splitlines()[0],
             "mihomo": run([mihomo, "-v"], environment).splitlines()[0],
             "caddy": run([caddy, "version"], environment).splitlines()[0],
-            "checks": "Valid and wrong pins for Trojan and AnyTLS (sing-box and Mihomo), Hy2 hopping, public IP ACME, IPv4/IPv6 HTTPS health, CA recovery, trust/IP verification, token routes and rotation"}
+            "checks": "Valid and wrong pins for Trojan and AnyTLS (sing-box and Mihomo), IPv4/IPv6 Hy2 hopping, public IP ACME, IPv4/IPv6 HTTPS health, CA recovery, trust/IP verification, token routes and rotation"}
 
 
 def main():

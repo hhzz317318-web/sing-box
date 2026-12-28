@@ -1,10 +1,11 @@
-"""Health gate for a management-script upgrade. No service or firewall writes."""
+"""Shared script and core upgrade checks. Only core upgrades restart sing-box."""
 import contextlib
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import signal
 import stat
@@ -24,7 +25,7 @@ class GateError(Exception):
 
 
 def log(message):
-    # The shell captures stdout solely for the script backup path.
+    # The shell captures stdout solely for the backup path.
     print(message, file=sys.stderr, flush=True)
 
 
@@ -281,7 +282,8 @@ def checked(args, settings, inputs, previous=None):
             time.sleep(2)
 
 
-def upgrade(source, args):
+@contextlib.contextmanager
+def upgrade_session(args):
     if (args.target.is_symlink() or not args.target.is_dir() or not args.conf_dir.is_dir()
             or (args.target / "src").is_symlink()
             or any(p.is_symlink() for p in (args.target / "src").glob("*.py"))):
@@ -298,12 +300,20 @@ def upgrade(source, args):
             if dest.parent != args.output_dir.parent.resolve() or not dest.name.startswith(".sub-generation-"):
                 raise GateError("订阅目录指向非受管位置")
         baseline = checked(args, settings, inputs)
-        original = args.target.stat()
         data = Path(tempfile.mkdtemp(prefix="upgrade-data-", dir=args.root))
         log("升级数据备份目录（含凭据，请妥善保管） " + str(data))
         if snapshot(protected_files(args), data) != inputs:
-            raise GateError("预检后配置已变化，未切换脚本")
+            raise GateError("预检后配置已变化，已停止升级")
         published = snapshot(publication_files(args), data) if enabled else {}
+        yield SimpleNamespace(settings=settings, inputs=inputs, baseline=baseline, data=data,
+                              published=published, public_dir=args.output_dir.resolve() if enabled else None)
+
+
+def upgrade(source, args):
+    with upgrade_session(args) as gate:
+        original = args.target.stat()
+        inputs, settings, baseline = gate.inputs, gate.settings, gate.baseline
+        enabled = settings.get("enabled", False)
 
         def verify():
             compare_inputs(args, inputs)
@@ -324,25 +334,121 @@ def upgrade(source, args):
             try:
                 if not os.path.samestat(original, args.target.stat()):
                     raise GateError("未恢复原脚本目录")
-                if enabled and snapshot(publication_files(args)) != published:
+                if enabled and snapshot(publication_files(args)) != gate.published:
                     raise GateError("旧订阅文件或报告未完整恢复")
                 checked(args, settings, inputs, baseline)
             except (Exception, KeyboardInterrupt) as recovery:
                 detail = str(recovery) if isinstance(recovery, GateError) else "无法确认运行状态"
-                raise GateError(f"回滚复检失败：{detail}。请人工检查，保留备份 {data}") from None
+                raise GateError(f"回滚复检失败：{detail}。请人工检查，保留备份 {gate.data}") from None
             raise GateError("已保留或回滚到原版本，复检通过。") from None
         log("升级健康门通过，节点、订阅设置、Hy2 范围和 UFW 规则保持不变。")
         return old_script
 
 
-def main(source, target):
+def validate_core(candidate, version, args):
+    """Check the exact executable that will be installed without logging its config."""
+    try:
+        output = subprocess.run([candidate, "version"], check=True, timeout=15,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        if not output.splitlines() or output.splitlines()[0].split()[:3] != [
+                b"sing-box", b"version", version.removeprefix("v").encode("ascii")]:
+            raise GateError("新内核与请求的版本不一致，未切换")
+        subprocess.run([candidate, "check", "-c", args.root / "config.json", "-C", args.conf_dir],
+                       check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise GateError("新内核程序或现有配置检查未通过，未切换") from None
+
+
+def restart_core(init_system):
+    command = (["systemctl", "restart", "sing-box"] if init_system == "systemd"
+               else ["rc-service", "sing-box", "restart"])
+    try:
+        subprocess.run(command, check=True, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise GateError("sing-box 服务重启失败") from None
+    time.sleep(1)
+
+
+def verify_core(args, gate, binary, expected):
+    # Updating the core must not republish, repair, enable or rotate subscriptions.
+    checked(args, gate.settings, gate.inputs, gate.baseline)
+    if gate.settings.get("enabled") and (args.output_dir.resolve() != gate.public_dir or
+                                        snapshot(publication_files(args)) != gate.published):
+        raise GateError("订阅目录、文件或报告发生变化，未覆盖外部修改")
+    if not os.path.samestat(expected, binary.lstat()):
+        raise GateError("复检期间内核文件发生变化")
+
+
+def upgrade_core(source, args, version):
+    binary = args.root / "bin/sing-box"
+    if (binary.parent.is_symlink() or binary.is_symlink() or not binary.is_file()
+            or source.is_symlink() or not source.is_file() or not (args.root / "config.json").is_file()):
+        raise GateError("内核程序或配置路径无效，未切换")
+    original = binary.lstat()
+    with upgrade_session(args) as gate:
+        fd, name = tempfile.mkstemp(prefix=".program-new.", dir=binary.parent)
+        stage = Path(name)
+        backup = binary.parent / (".program-previous." + secrets.token_hex(12))
+        try:
+            with os.fdopen(fd, "wb") as out, source.open("rb") as src:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fchmod(out.fileno(), 0o755)
+                os.fsync(out.fileno())
+                staged = os.fstat(out.fileno())
+            validate_core(stage, version, args)
+            compare_inputs(args, gate.inputs)
+            if not os.path.samestat(original, binary.lstat()) or not os.path.samestat(staged, stage.lstat()):
+                raise GateError("预检期间内核文件发生变化，未切换")
+            # Keep the old inode (including ownership and capabilities) under a
+            # separate name. Both the replacement and recovery are local renames.
+            os.link(binary, backup, follow_symlinks=False)
+            try:
+                if not os.path.samestat(original, backup.lstat()):
+                    raise GateError("原内核文件已被替换，未切换")
+                log("旧内核备份 " + str(backup))
+                os.replace(stage, binary)
+                log("已切换内核，重启 sing-box 并核对运行状态。")
+                restart_core(args.init_system)
+                verify_core(args, gate, binary, staged)
+            except (Exception, KeyboardInterrupt) as error:
+                reason = str(error) if isinstance(error, GateError) else "内核切换或复检中断"
+                if stage.exists() and binary.exists() and os.path.samestat(original, binary.lstat()):
+                    if os.path.samestat(original, backup.lstat()):
+                        backup.unlink()
+                    raise GateError("内核未切换，仍在使用原程序。") from None
+                log(reason + "，正在恢复原内核。")
+                try:
+                    if not os.path.samestat(staged, binary.lstat()) or not os.path.samestat(original, backup.lstat()):
+                        raise GateError("内核或备份已被其他操作替换，未覆盖")
+                    os.replace(backup, binary)
+                    if not os.path.samestat(original, binary.lstat()):
+                        raise GateError("未恢复原内核文件")
+                    restart_core(args.init_system)
+                    verify_core(args, gate, binary, original)
+                except (Exception, KeyboardInterrupt) as recovery:
+                    detail = str(recovery) if isinstance(recovery, GateError) else "无法确认运行状态"
+                    location = backup if backup.exists() else binary
+                    raise GateError(f"内核回滚复检失败，{detail}。请人工检查 {location} 和备份 {gate.data}") from None
+                raise GateError("内核升级失败，已回滚到原版本，复检通过。") from None
+            log("内核升级健康门通过。")
+            return backup
+        finally:
+            stage.unlink(missing_ok=True)
+
+
+def main(source, target, core_version=None):
     def cancel(signum, frame):
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGHUP, cancel)
     try:
-        print(upgrade(source, layout(target)))
+        args = layout(target)
+        if core_version is None:
+            print(upgrade(source, args))
+        else:
+            print(upgrade_core(source, args, core_version))
     except GateError as error:
         sys.exit("升级未完成：" + str(error))
     except (Exception, KeyboardInterrupt):

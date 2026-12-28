@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .test-output/
 /delivery/
+/_archive/
+*.key
+*.minisign.key
+/.minisign/

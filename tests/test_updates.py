@@ -18,6 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 import release
 import hy2_hopping
+import signed_fixture
 
 
 def program(version):
@@ -28,6 +29,12 @@ def program(version):
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux filesystem/service integration")
 class UpdateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        group = tempfile.TemporaryDirectory(prefix="ephemeral-signing-")
+        cls.addClassCleanup(group.cleanup)
+        cls.source, cls.secret = signed_fixture.configured_source(Path(group.name))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="update-test-")
         self.addCleanup(self.temp.cleanup)
@@ -56,7 +63,17 @@ class UpdateTests(unittest.TestCase):
         self.tools = self.root / "tools"
         self.tools.mkdir()
         for name, command in {
-            "systemctl": 'test "$*" = "is-active --quiet sing-box"',
+            "systemctl": """
+if [ -z "$TEST_CORE" ]; then
+    test "$*" = "is-active --quiet sing-box"
+    exit $?
+fi
+case "$*" in "is-active --quiet sing-box"|"restart sing-box") ;; *) exit 1;; esac
+case "$("$TEST_BINARY" version)" in "sing-box version 9.99") v=new;; *) v=old;; esac
+echo "$1 $v" >> "$TEST_HISTORY"
+if [ "$1" = restart ] && [ -n "$TEST_FAIL_START" ] && [ "$v" = new ]; then exit 1; fi
+exit 0
+""",
             "ufw": 'test "$*" = status && echo "Status: active"',
             "iptables": "case \"$*\" in '-t nat -C PREROUTING '*) exit 0;; '-t nat -S PREROUTING') echo '"
                         + hy2_hopping.nat_rules(state)[0] + "';; *) exit 1;; esac",
@@ -69,8 +86,8 @@ class UpdateTests(unittest.TestCase):
         self.node_files = {path: path.read_bytes() for path in (
             self.root / "config.json", self.root / "conf/node.json", self.root / "bin/tls.key",
             self.root / "caddy/Caddyfile", self.root / "hy2-hopping/state.json")}
-        self.archive = self.root / "package.tar.gz"
-        self.checksum = self.root / "checksum"
+        self.archive = self.root / "code.tar.gz"
+        self.checksum = self.root / "code.tar.gz.sha256"
         self.metadata = self.root / "release.json"
         for name in ("user.rules", "before.rules", "before6.rules", "user6.rules"):
             path = self.root.parent / "ufw" / name
@@ -97,26 +114,33 @@ class UpdateTests(unittest.TestCase):
                         if tamper and entry.name == "src/core.sh":
                             entry.size -= 1
                         return entry
-                    bundle.add(REPO / name, arcname=name, filter=filtered)
+                    bundle.add(self.source / name, arcname=name, filter=filtered)
         else:
             name = "sing-box-9.99/sing-box" if kind == "core" else "caddy"
-            data = program(version)
+            data = program("sing-box version 9.99" if kind == "core" and version == "new" else version)
             with tarfile.open(self.archive, "w:gz") as bundle:
                 entry = tarfile.TarInfo(name)
                 entry.size, entry.mode = len(data), 0o755
                 bundle.addfile(entry, io.BytesIO(data))
         self.checksum.write_text(hashlib.sha256(self.archive.read_bytes()).hexdigest() + "  code.tar.gz\n")
 
-        filename = {"sh": "code.tar.gz", "core": "sing-box-9.99-linux-amd64.tar.gz",
+        if kind == "sh":
+            signed_fixture.sign(self.archive, self.secret)
+            self.metadata.write_text(json.dumps(signed_fixture.metadata(release.VERSION, self.archive)))
+            return
+        filename = {"core": "sing-box-9.99-linux-amd64.tar.gz",
                     "caddy": "caddy_9.99_linux_amd64.tar.gz"}[kind]
-        self.metadata.write_text(json.dumps({"tag_name": release.VERSION if kind == "sh" else "v9.99", "draft": False,
+        self.metadata.write_text(json.dumps({"tag_name": "v9.99", "draft": False,
             "assets": [{"name": filename, "digest": "sha256:" + hashlib.sha256(self.archive.read_bytes()).hexdigest()}]}))
 
     def run_update(self, body, **options):
-        environment = dict(os.environ, TEST_ARCHIVE=str(self.archive), TEST_CHECKSUM=str(self.checksum),
+        history = self.root / "history"
+        environment = dict(os.environ, TEST_CORE="1" if "update core" in body else "",
+                           TEST_BINARY=str(self.root / "bin/sing-box"), TEST_HISTORY=str(history),
+                           TEST_ARCHIVE=str(self.archive), TEST_CHECKSUM=str(self.checksum),
                            TEST_METADATA=str(self.metadata), PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
                            **options)
-        if "update sh " in body or "upgrade_script=1" in body:
+        if "update sh" in body or "upgrade_script=1" in body:
             # The test process owns the real UDP socket checked via /proc.
             binary = self.root / "bin/sing-box"
             binary.unlink()
@@ -148,10 +172,29 @@ warn() { printf '%s\\n' "$*" >&2; }
 _green() { printf '%s' "$*"; }
 download_file() { cp -- "$TEST_ARCHIVE" "$tmpfile"; }
 _wget() {
-    if [[ $* == *.sha256 ]]; then cat "$TEST_CHECKSUM"
+    if [[ $* == *"code.tar.gz.minisig -O "* ]]; then cp "$TEST_ARCHIVE.minisig" "${@: -1}"
+    elif [[ $* == *"code.tar.gz.sha256 -O "* ]]; then cp "$TEST_CHECKSUM" "${@: -1}"
+    elif [[ $* == *" -O "* ]]; then cp "$TEST_METADATA" "${@: -1}"
     elif [[ $BAD_METADATA ]]; then echo "$BAD_METADATA"
     else cat "$TEST_METADATA"
     fi
+}
+# In this shell fixture the Python test process owns the UDP socket. Keep
+# the real /proc probe, substituting only the owner for the shell doubles.
+python3() {
+    if [[ $4 != switch-core ]]; then command python3 "$@"; return; fi
+    shift 2
+    command python3 -I -B -c '
+import sys, runpy
+from pathlib import Path
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import upgrade
+probe = upgrade.core_listeners
+with patch.object(upgrade, "core_listeners", lambda binary: probe(Path(sys.executable))):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+' "$@"
 }
 sleep() { :; }
 systemctl() {
@@ -161,8 +204,11 @@ systemctl() {
     [[ ! ( $TEST_FAIL_START && $("$binary" version) == new ) ]]
 }
 ''' + body
-        return subprocess.run(["bash", "-c", script, "test", str(self.root), str(REPO)],
+        return subprocess.run(["bash", "-c", script, "test", str(self.root), str(self.source)],
                               capture_output=True, text=True, encoding="utf-8", timeout=30, env=environment)
+
+    def service_history(self):
+        return (self.root / "history").read_text().splitlines()
 
     def test_bad_archive_cannot_replace_existing_program(self):
         self.archive.write_bytes(b"not a tar archive")
@@ -186,23 +232,35 @@ update core v9.99
         result = self.run_update("update core v9.99", TEST_FAIL_CONFIG="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "bin/sing-box").read_bytes(), program("old"))
-        self.assertNotIn("SERVICE", result.stdout)
+        self.assertIn("现有配置检查未通过", result.stderr)
+        self.assertEqual(self.service_history(), ["is-active old"])
+
+    def test_core_rejects_wrong_version_before_restart(self):
+        self.package(version="sing-box version 1.0")
+        result = self.run_update("update core v9.99")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("版本不一致", result.stderr)
+        self.assertEqual(self.service_history(), ["is-active old"])
+        self.assertEqual((self.root / "bin/sing-box").read_bytes(), program("old"))
 
     def test_failed_new_service_restores_and_restarts_old_program(self):
         self.package()
         result = self.run_update("update core v9.99", TEST_FAIL_START="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "bin/sing-box").read_bytes(), program("old"))
-        self.assertIn("SERVICE restart new", result.stdout)
-        self.assertIn("SERVICE restart old", result.stdout)
+        self.assertEqual(self.service_history(), ["is-active old", "restart new", "restart old", "is-active old"])
+        self.assertIn("已回滚到原版本，复检通过", result.stderr)
         self.assertNotIn("更新成功", result.stdout)
 
     def test_success_is_reported_only_after_service_health_check(self):
         self.package()
-        result = self.run_update('update core v9.99; result=$?; echo "BACKUP=$is_download_backup"; exit "$result"')
+        result = self.run_update('update core; result=$?; echo "BACKUP=$is_download_backup"; exit "$result"')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "bin/sing-box").read_bytes(), program("new"))
-        self.assertLess(result.stdout.index("SERVICE is-active new"), result.stdout.index("更新成功"))
+        self.assertEqual((self.root / "bin/sing-box").read_bytes(), program("sing-box version 9.99"))
+        self.assertEqual(self.service_history(), ["is-active old", "restart new", "is-active new"])
+        self.assertIn("内核升级健康门通过", result.stderr)
+        self.assertIn("订阅未开启", result.stderr)
+        self.assertIn("更新成功", result.stdout)
         backup = next(line[7:] for line in result.stdout.splitlines() if line.startswith("BACKUP="))
         self.assertEqual(Path(backup).read_bytes(), program("old"))
 
@@ -220,6 +278,25 @@ update core v9.99
         self.assertEqual((self.root / "sh/src/subscription.py").read_bytes(), (REPO / "src/subscription.py").read_bytes())
         self.assertEqual((self.root / "sh/operator-note").read_text(), "keep local script file")
         self.assertNotIn("SERVICE", result.stdout)
+
+    def test_installed_updater_follows_a_signed_new_version(self):
+        old_version = release.VERSION
+        major, minor = old_version.split(".")
+        new_version = major + "." + str(int(minor) + 1)
+        candidate = self.root / "next"
+        shutil.copytree(self.source, candidate)
+        for name in ("install.sh", "sing-box.sh", "src/release.py"):
+            path = candidate / name
+            path.write_bytes(path.read_bytes().replace(old_version.encode(), new_version.encode()))
+        signed_fixture.tool(candidate, "refresh")
+        signed_fixture.tool(candidate, "pack", self.root)
+        signed_fixture.sign(self.archive, self.secret)
+        self.metadata.write_text(json.dumps(signed_fixture.metadata(new_version, self.archive)))
+        result = self.run_update(f"is_sh_ver={old_version}\nupdate sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("升级健康门通过", result.stderr)
+        self.assertIn(new_version, (self.root / "sh/sing-box.sh").read_text())
+        self.assertEqual((self.root / "sh/src/release.py").read_bytes(), (candidate / "src/release.py").read_bytes())
 
     def test_update_sh_returns_failure_after_automatic_health_rollback(self):
         self.package("sh")
@@ -286,6 +363,38 @@ update core v9.99
         self.assertNotIn("previous.link", result.stdout)
         self.assertEqual(orig, {p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
 
+    def test_signature_failures_stop_before_upgrade(self):
+        self.package("sh")
+        signature = Path(str(self.archive) + ".minisig")
+        valid = signature.read_bytes()
+        inode = (self.root / "sh").stat().st_ino
+        for case in ("missing", "invalid", "other_key", "changed_bytes", "unlocked", "wrong_tag"):
+            with self.subTest(case=case):
+                signature.write_bytes(valid)
+                original = self.archive.read_bytes()
+                if case == "missing":
+                    signature.unlink()
+                elif case == "invalid":
+                    signature.write_bytes(b"bad signature")
+                elif case == "other_key":
+                    signed_fixture.sign(self.archive, signed_fixture.keypair(self.root, "other")[1])
+                elif case == "changed_bytes":
+                    self.archive.write_bytes(original + b"tamper")
+                self.checksum.write_text(hashlib.sha256(self.archive.read_bytes()).hexdigest() + "  code.tar.gz\\n")
+                if signature.exists():
+                    metadata = signed_fixture.metadata(release.VERSION, self.archive)
+                    if case == "unlocked":
+                        metadata["immutable"] = False
+                    if case == "wrong_tag":
+                        metadata["tag_name"] = "v1.29"
+                    self.metadata.write_text(json.dumps(metadata))
+                result = self.run_update(f"update sh {release.VERSION}")
+                self.assertNotEqual(result.returncode, 0, case)
+                self.assertNotIn("升级预检", result.stderr)
+                self.assertEqual((self.root / "sh").stat().st_ino, inode)
+                self.assertFalse(list(self.root.glob("upgrade-data-*")))
+                self.archive.write_bytes(original)
+
     def test_wrong_script_checksum_preserves_existing_script(self):
         self.package("sh")
         self.checksum.write_text("0" * 64)
@@ -323,9 +432,9 @@ update core v9.99
 
     def test_downloaded_installer_uses_tag_and_preserves_firewall_and_nodes(self):
         self.package("sh")
-        installer = (REPO / "install.sh").read_text(encoding="utf-8")
+        installer = (self.source / "install.sh").read_text(encoding="utf-8")
         functions = installer[installer.index("stage_scripts() {"):installer.index("# get server ip")]
-        pins = "\n".join(line for line in installer.splitlines() if line.startswith(("script_version=", "verifier_sha256=")))
+        pins = "\n".join(line for line in installer.splitlines() if line.startswith(("script_version=", "verifier_sha256=", "release_pubkey=")))
         body = '''
 upgrade_script=1
 unset local_install is_core_ver is_core_file
@@ -337,17 +446,23 @@ pass_args() { :; }
 install_pkg() { touch "$is_pkg_ok"; }
 _wget() {
     echo "$*" >>"$is_core_dir/requests"
-    if [[ $* == *.sha256 ]]; then cat "$TEST_CHECKSUM"; else cp "$TEST_ARCHIVE" "$tmpsh"; fi
+    case "$*" in
+        *"code.tar.gz.minisig -O "*) cp "$TEST_ARCHIVE.minisig" "${@: -1}" ;;
+        *"code.tar.gz.sha256 -O "*) cp "$TEST_CHECKSUM" "${@: -1}" ;;
+        *"api.github.com/"*) cp "$TEST_METADATA" "${@: -1}" ;;
+        *) cp "$TEST_ARCHIVE" "${@: -1}" ;;
+    esac
 }
 ufw() { touch "$is_core_dir/firewall-called"; exit 1; }
 ''' + pins + "\n" + functions + installer[installer.index("exit_and_del_tmpdir() {"):installer.index("# start.")] + '\nmain --upgrade-script --no-subscription\n'
         result = self.run_update(body)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = (self.root / "requests").read_text().splitlines()
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(all(f"/releases/download/{release.VERSION}/code.tar.gz" in call for call in calls))
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(f"/releases/download/{release.VERSION}/code.tar.gz" in call for call in calls[:3]))
+        self.assertIn(f"/releases/tags/{release.VERSION}", calls[3])
         self.assertFalse((self.root / "firewall-called").exists())
-        self.assertEqual((self.root / "sh/src/release.py").read_bytes(), (REPO / "src/release.py").read_bytes())
+        self.assertEqual((self.root / "sh/src/release.py").read_bytes(), (self.source / "src/release.py").read_bytes())
         self.assertTrue(list(self.root.glob("sh-backup-*")))
 
     def test_default_binaries_use_pins_without_network_metadata(self):
@@ -366,7 +481,7 @@ done
         self.assertNotIn("NETWORK", result.stderr)
 
     def test_invalid_jq_or_core_never_becomes_installable(self):
-        installer = (REPO / "install.sh").read_text(encoding="utf-8")
+        installer = (self.source / "install.sh").read_text(encoding="utf-8")
         for kind in ("jq", "core"):
             result = self.run_update(installer[installer.index("install_binary() ("):installer.index("# get server ip")] + '''
 tmpdir=$is_core_dir/work
@@ -385,20 +500,22 @@ install_binary ''' + kind)
             self.assertFalse((self.root / "work" / (kind + "-ok")).exists())
 
     def test_install_upgrade_preserves_existing_node_configuration(self):
-        installer = (REPO / "install.sh").read_text(encoding="utf-8")
+        self.package("sh")
+        installer = (self.source / "install.sh").read_text(encoding="utf-8")
         main = (installer[installer.index("stage_scripts() {"):installer.index("# get server ip")] +
                 installer[installer.index("exit_and_del_tmpdir() {"):installer.index("# start.")])
         body = '''
 upgrade_script=1
-local_install=1
 subscription_auto=0
 unset is_core_ver is_core_file
 is_pkg_ok=$is_core_dir/package-ok
 tmpdir=$is_core_dir/work
-pass_args() { :; }
+tmpsh=$tmpdir/tmpsh
+pass_args() { local_install=1; }
 install_pkg() { touch "$is_pkg_ok"; }
-cd "$2" || exit 1
-''' + main + '\nmain --upgrade-script --no-subscription\n'
+cd "$1" || exit 1
+''' + "\n".join(line for line in installer.splitlines() if line.startswith(
+            ("script_version=", "verifier_sha256=", "release_pubkey="))) + "\n" + main + '\nmain --upgrade-script --no-subscription\n'
         result = self.run_update(body)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "sh/src/subscription.py").read_bytes(), (REPO / "src/subscription.py").read_bytes())

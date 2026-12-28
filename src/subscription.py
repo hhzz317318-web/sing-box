@@ -383,7 +383,8 @@ def node_outbounds(args, settings):
                         node["obfs"] = {"type": required(inbound["obfs"], "type"),
                                         "password": required(inbound["obfs"], "password")}
                     if protocol == "hysteria2":
-                        ports = hy2_hopping.client_range(hop_state, path.name, inbound_index - 1, port, server)
+                        ports = hy2_hopping.client_range(hop_state, path.name, inbound_index - 1, port,
+                                                         server, inbound.get("listen", "::"))
                         if ports:
                             node["server_ports"] = [ports.replace("-", ":")]
                             node["hop_interval"] = str(hy2_hopping.INTERVAL) + "s"

@@ -4,6 +4,8 @@
 脚本安装、更新和迁移使用本 fork 的 Release；sing-box 内核与 Caddy 使用各自官方发布。
 从 v1.22 起，订阅下载自动使用公网 IP，不需要域名、DNS 解析或手工导入证书。
 
+以下命令仅适用于 v1.30 正式发布后。此前请用 [v1.29 说明](https://github.com/hhzz317318-web/sing-box/blob/v1.29/docs/subscription.md)。
+
 ## 运行要求
 
 - 原脚本所在的同一台 Linux VPS，仅收集 `/etc/sing-box/conf/*.json`。
@@ -22,8 +24,8 @@
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
-  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.30/install.sh &&
+  printf '%s  %s\n' ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14 "$f" | sha256sum -c - &&
   bash "$f"
 )
 ```
@@ -43,8 +45,8 @@ IP 探测通过 HTTPS 查询公网地址，不会上传节点内容、密码或�
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
-  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.30/install.sh &&
+  printf '%s  %s\n' ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14 "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script
 )
 ```
@@ -52,7 +54,7 @@ IP 探测通过 HTTPS 查询公网地址，不会上传节点内容、密码或�
 仅在从未配置过订阅时，迁移命令才会在脚本升级完成后另行执行首次订阅设置。首次设置失败时可单独运行 `sb sub setup` 重试。已配置或已关闭的订阅沿用原设置，升级不会重置令牌、地址或开启状态。
 仅升级管理脚本时，增加 `--no-subscription`。此选项阻止首次配置，已开启的订阅仍会自动刷新并复检。
 
-已经切换到本 fork 的用户，也可以先 `sb update sh`，再 `sb sub setup`。
+已使用本项目 v1.29 或更早版本时，请先用上面的安装器迁移。旧版 `sb update sh` 无法验签。已安装 v1.30 或更高版本时，后续更新可直接用 `sb update sh`。仅在需要首次启用或主动更改订阅时运行 `sb sub setup`。
 仅更新脚本不会自动更换旧版正在工作的域名路由；运行 setup 才会申请 IP 证书、切换下载入口。
 旧版 `--subscription-domain` 参数会明确报错，避免继续依赖域名。
 
@@ -61,25 +63,34 @@ Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
 
 ### 保持现有节点和订阅入口升级
 
-从 v1.25、v1.28 等旧版本升级时，请用 [README 的单行升级命令](../README.md)或下面的完整命令。两种方式都先校验 v1.29 安装器，再执行健康门，保留节点配置、密钥、订阅令牌和 Caddy 路由。不重新申请证书。
+从 v1.29 及更早版本升级时，请用 [README 的单行升级命令](../README.md)或下面的完整命令。两种方式都先校验 v1.30 安装器、签名、摘要及不可变发布状态，再执行健康门，保留节点配置、密钥、订阅令牌和 Caddy 路由。不重新申请证书。
 
 ```bash
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
-  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.30/install.sh &&
+  printf '%s  %s\n' ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14 "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script --no-subscription
 )
 ```
 
 成功后只需在客户端更新原订阅。已关闭订阅的服务器可单独运行 `sb sub setup` 主动开启订阅。
 
-从 v1.24 起，`sb update core`、`sb update caddy` 先在临时目录验证新程序及现有配置，再替换程序并检查服务。启动失败会恢复旧程序并返回失败；现有节点配置不作修改。`sb update sh` 先验证脚本包校验值与 Bash 语法，保留本地附加文件，并显示旧版本备份路径。
+## 内核升级与回滚
+
+安装 v1.30 管理脚本后，用 `sb update core` 更新到上游最新正式版，或用 `sb update core v1.14.11` 指定版本。若版本相同，直接退出。更新会重启 sing-box，现有连接可能中断。请暂停其他配置和防火墙操作。
+
+1. **预检**　下载到临时目录，核对官方 SHA-256。与脚本升级共用同一组锁，依次核对服务、实际入站、Hy2 跳跃和 UFW。订阅已开启时还按下方健康门标准核对 Caddy、证书、凭据、导出和四类 HTTPS 下载。原有故障未通过复查时，保留正在运行的内核。
+2. **切换**　备份配置和已启用的订阅，核对候选内核版本，用它检查现有配置。在同一目录保留旧内核，原子替换程序并重启 sing-box。备份或配置检查失败会在替换前停止。
+3. **复检**　核对新程序实际持有的 TCP/UDP 入站，复用 `sb sub health` 的升级检查，比较前后状态。不会刷新订阅或改变地址，订阅关闭时跳过订阅下载，仍检查入站、Hy2 和 UFW。关键检查失败会等待 2 秒复查一次。
+4. **回滚**　重启失败或复查仍有异常时，自动换回旧内核，重启并复检。即使恢复成功，更新命令也会返回失败。脚本不会覆盖外部修改的配置或重载 UFW。若提示回滚或复检失败，请保留备份，核对 `sb v`、服务状态、`sb hy2-hop status` 和已开启订阅的 `sb sub health`。断电或强制终止进程后也需人工复核。
+
+升级成功后，旧程序保留在 `/etc/sing-box/bin/.program-previous.*`。配置及已启用的订阅备份在 `/etc/sing-box/upgrade-data-*`，含敏感信息，请勿分享。用 `sb backups` 查看占用。
 
 ## 脚本升级与备份
 
-`sb update sh` 由已安装版本执行。**从旧版首次升级到 v1.29 须用上方安装器才能启用健康门**。从 v1.29 起，后续升级管理脚本直接运行 `sb update sh`，无需追加 `sb sub refresh`。更新内核和 Caddy 仍沿用各自的配置检查与服务重启回滚流程。
+`sb update sh` 由已安装版本执行。**从 v1.29 及更早版本首次升级须用上方安装器才能启用验签**。从 v1.30 起，后续升级管理脚本直接运行 `sb update sh`，无需追加 `sb sub refresh`。`sb update caddy` 仍单独检查配置和服务，启动失败时恢复原程序。
 
 从 v1.28 起，安装器和脚本更新命令先在原目录旁准备完整副本，保留自定义文件，校验代码后通过 Linux 目录交换整体切换。切换后复核失败会尝试换回旧目录。如果文件系统不支持目录交换，升级会停止，原脚本目录保持可用。节点、订阅设置与 UFW 配置位于脚本目录之外。
 
@@ -88,11 +99,15 @@ Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
 3. **刷新和复检。** 仅刷新原先已开启的订阅。复用 `sb sub health`，核对四种导出内容、证书链、地址、节点数和运行状态，再对比入站、配置及 UFW。关键检查失败时等待 2 秒再查一次。出口 IP 探测失败或不一致、有效证书不足 24 小时到期只告警。手动健康检查仍会报告这些异常。
 4. **失败处理。** 无法刷新、关键检查复查仍失败或发现配置变化时，撤销本次订阅发布和脚本切换，复检旧版本并返回失败。只回滚本次写入，不覆盖外部修改的节点、密钥、订阅设置或防火墙，不重载 UFW。若仍异常，保留备份，检查 `sb v`、`sb sub health`、`sb hy2-hop status` 及服务状态后再重试。断电或进程被强制终止后需要人工复核。
 
-## v1.29 安全说明
+## v1.30 安全说明
 
-**安装与更新。** README 单行安装命令和本页完整命令都固定下载 `v1.29/install.sh`，先核对 SHA-256 再执行。单行安装命令在 Bash 变量中保存待执行的脚本，完整命令使用临时文件。安装器只下载同版本脚本包，校验压缩包和内置检查器，再由检查器核对版本、文件类型和执行代码的摘要。首次安装默认使用 sing-box 1.14.11、Caddy 2.11.9 和 jq 1.8.2。仅在需要下载安装时核对相应的 amd64 或 arm64 摘要，已有 jq 和通过系统包管理器安装的依赖沿用系统管理方式。
+**发布签名。** 首次运行前，通过独立渠道核对一键命令里的安装器 SHA-256。固定摘要的安装器和随后的管理脚本均内置 Minisign Ed25519 公钥，不从下载位置获取新公钥。`code.tar.gz.minisig` 签署整个压缩包，包含安装器、版本和代码校验器。先验签再读取包内文件。缺少签名、密钥不符、摘要或版本不匹配均停止。在线安装还会核对 GitHub API 中不可变的正式版本和三个已上传附件的摘要。网络失败或 API 限流时请稍后重试。自动回滚直接恢复本机原目录，允许还原升级前的 v1.29。
 
-- `sb update sh v1.29` 可指定脚本版本。原有 `sb update core`、`sb update sh` 和 `sb update caddy` 不指定版本时仍查询最新正式版，再按确定的标签下载。升级管理脚本不会自动替换已安装的内核或 Caddy。
+优先使用系统 `minisign`。在线缺少时，临时下载官方 Minisign 2.0.1 的 Linux 压缩包，验证固定 SHA-256 后使用对应架构的程序。若临时目录不允许执行，请先通过系统包管理器安装 `minisign`。脚本不处理维护者的私钥。
+
+**安装与更新。** README 单行安装命令和本页完整命令都固定下载 `v1.30/install.sh`，先核对 SHA-256 再执行。单行安装命令在 Bash 变量中保存待执行的脚本，完整命令使用临时文件。安装器只下载同版本脚本包，校验压缩包和内置检查器，再由检查器核对版本、文件类型和执行代码的摘要。首次安装默认使用 sing-box 1.14.11、Caddy 2.11.9 和 jq 1.8.2。仅在需要下载安装时核对相应的 amd64 或 arm64 摘要，已有 jq 和通过系统包管理器安装的依赖沿用系统管理方式。
+
+- `sb update sh` 可以指定更高的已签名版本，拒绝下载降级。原有 `sb update core`、`sb update sh` 和 `sb update caddy` 不指定版本时仍查询最新正式版，再按确定的标签下载。升级管理脚本不会自动替换已安装的内核或 Caddy。
 - 其他版本使用 GitHub 官方仓库该标签下的精确文件名和 SHA-256 摘要。旧版本缺少摘要、API 限流或校验不一致时会停止。请勿通过关闭 HTTPS 验证绕过检查。`-l` 和 `-f` 使用操作者提供的本地文件，请先独立核实来源。
 - 安装器中的固定摘要能检测下载文件被替换。若复制命令的页面本身被篡改，攻击者也可能替换命令中的摘要。请从可信渠道核对入口和摘要。这里没有假设每个上游都提供可独立验证的签名。
 
@@ -119,7 +134,7 @@ Caddy 太旧时，先运行 `sb update caddy`，再运行 `sb sub setup`。
 
 文件核对 4/4 仅表示四份下载内容与本机文件一致。健康检查还会显示四个客户端各自能导入多少节点，以及是否有跳过记录。任一客户端为零时，检查会返回非零，详情可用 `sb sub status` 查看。删除最后一个节点后仍会清空导出内容，不会恢复已经删除的节点。
 
-有跳跃记录时还会核对监听端口和当前内核中的受管 NAT 规则。发现规则缺失、重复、分配未应用或状态无法确认时会提示检查，不会重载 UFW。未配置过跳跃时跳过这一步。
+有跳跃记录时还会核对监听端口和当前内核中的受管 NAT 规则。双栈节点分别核对 IPv4 和 IPv6。旧版 IPv4 跳跃升级后需运行 `sb hy2-hop sync` 才会补齐 IPv6，沿用原范围。同步会按需重载 UFW，并刷新已启用的订阅。详情见 [Hy2 双栈跳跃](hy2-hopping.md)。健康检查发现规则缺失、重复、分配未应用或状态无法确认时只提示检查，不会重载 UFW。未配置过跳跃时跳过这一步。
 
 Linux 下还会检查设置、IP 订阅的 Caddy 站点配置及四份导出文件的所有者与权限。设置仅允许 root 读写，站点配置和导出文件可额外授权配置的 Caddy 服务组读取。健康检查不会改动文件权限或撤销节点凭据。显示链接时会单独提示泄露风险。已启用 Hy2 跳跃的节点会在兼容性报告中提示外部 UDP 范围和单端口回退风险。
 
@@ -127,24 +142,14 @@ Linux 下还会检查设置、IP 订阅的 Caddy 站点配置及四份导出文�
 
 ## 使用 Release 安装包
 
-从 [v1.29 Release](https://github.com/hhzz317318-web/sing-box/releases/tag/v1.29) 获取 `code.tar.gz` 与 `code.tar.gz.sha256`，核实来源后上传到 VPS。先校验并进入独立目录，任一步失败请停止操作。
+从 [v1.30 Release](https://github.com/hhzz317318-web/sing-box/releases/tag/v1.30) 下载 `code.tar.gz`、`code.tar.gz.minisig`、`code.tar.gz.sha256`，并放到同一新目录。另取 v1.30 的 `install.sh`，把下方摘要与独立可信渠道核对。请先安装系统 `minisign`。保留原订阅升级时，在该目录执行以下命令。
 
 ```bash
-sha256sum -c code.tar.gz.sha256 &&
-mkdir sing-box-v1.29 &&
-tar -xzf code.tar.gz -C sing-box-v1.29 &&
-cd sing-box-v1.29
-```
-
-已有 HTTPS 订阅并希望保留地址时，在解压目录执行以下命令。它沿用现有订阅设置，不重新探测公网 IP，不调整 Hy2 跳跃范围或 UFW 放行规则。
-
-```bash
+printf '%s  %s\n' ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14 install.sh | sha256sum -c - &&
 bash install.sh --upgrade-script --no-subscription -l
 ```
 
-已有节点、首次开启 HTTPS 订阅时使用 `bash install.sh --upgrade-script -l`。全新安装使用 `bash install.sh -l`。
-
-本地安装指从当前目录读取脚本源码，依赖和官方内核仍可能需要联网下载。
+已有节点且首次开启 HTTPS 订阅时，校验安装器后执行 `bash install.sh --upgrade-script -l`。全新安装使用 `bash install.sh -l`。本地模式只接收签名包，不再复制当前目录的源码。此路径不会查询线上锁定状态，仍需验签、匹配安装器固定版本和摘要。安装依赖与内核可能需要联网。
 
 ## 日常使用
 
@@ -195,8 +200,8 @@ Caddy 持续运行时会自动管理续期，不需要额外的 cron 任务；�
 (
   f=$(mktemp) || exit 1
   trap 'rm -f -- "$f"' EXIT
-  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.29/install.sh &&
-  printf '%s  %s\n' 22978441f97742d1218ac2a3d739b25839ada027b488e2309d65d4caf1a9b95f "$f" | sha256sum -c - &&
+  wget -qO "$f" https://raw.githubusercontent.com/hhzz317318-web/sing-box/v1.30/install.sh &&
+  printf '%s  %s\n' ce53f2f3035b3ea58754cba8b1b6e9a0c30ecb9d37741affbd05c55966a15b14 "$f" | sha256sum -c - &&
   bash "$f" --upgrade-script
 )
 ```

@@ -165,6 +165,29 @@ echo "$is_url"
         self.assertEqual(parse_qs(uri.query, keep_blank_values=True),
                          {"alpn": ["h3"], "pinSHA256": ["1".zfill(64)], "mport": ["42000-44999"]})
 
+    def test_menu_ipv6_link_uses_verified_range_and_brackets(self):
+        result, _ = self.run_shell(r'''
+mkdir -p "$is_core_dir/hy2-hopping"
+echo '{"version":1,"applied":true,"applied6":true,"nodes":{"existing.json:0":{"file":"existing.json","ipv6":true,"index":0,"port":30251,"start":42000,"end":44999,"enabled":true}}}' >"$is_hy2_hopping_state"
+is_protocol=hysteria2
+net=hysteria2
+port=30251
+password='test'
+is_config_name=existing.json
+is_dont_show_info=1
+source "$is_sh_dir/src/core.sh"
+get_ip() { ip=2606:4700:4700::1111; }
+openssl() { printf 'SHA256 Fingerprint=%064d\n' 1; }
+get addr
+info
+echo "$is_url"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        uri = urlsplit(result.stdout.strip())
+        self.assertEqual((uri.hostname, uri.port), ("2606:4700:4700::1111", 30251))
+        self.assertEqual(parse_qs(uri.query, keep_blank_values=True),
+                         {"alpn": ["h3"], "pinSHA256": ["1".zfill(64)], "mport": ["42000-44999"]})
+
     def test_direct_links_and_qr_show_the_correct_tls_policy(self):
         result, _ = self.run_shell(r'''
 source "$is_sh_dir/src/core.sh"

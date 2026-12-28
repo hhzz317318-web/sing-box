@@ -1,5 +1,6 @@
 """Check the tagged script archive before installing any of its executable files."""
 import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -8,11 +9,11 @@ import sys
 import tarfile
 
 
-VERSION = "v1.29"
+VERSION = "v1.30"
 # install.sh pins this verifier in turn. Exclude only that literal in install.sh.
-CODE_SHA256 = "8e89365478e4e565a91559a6fc5737890710db03442324c514eab53c655602ba"
+CODE_SHA256 = "1ad7e1f94245d19a25a8886aa16bf1e458048f584b1ae3314c5e6a2d9ea327c3"
 REQUIRED = {"install.sh", "sing-box.sh", "src/init.sh", "src/core.sh", "src/download.sh",
-            "src/subscription.sh", "src/subscription.py"}
+            "src/subscription.sh", "src/subscription.py", "src/release.py", "src/upgrade.py"}
 
 
 class RollbackError(RuntimeError):
@@ -30,7 +31,32 @@ def code_digest(files):
     return digest.hexdigest()
 
 
-def read_package(path, version):
+def verify_download(path, version, metadata):
+    """Check local sidecar and require immutable, matching online release assets."""
+    match = re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)", version)
+    if not match or tuple(map(int, match.groups())) < tuple(map(int, VERSION[1:].split("."))):
+        raise ValueError("unexpected version or downgrade")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    checksum = Path(str(path) + ".sha256")
+    if checksum.read_bytes() != (digest + "  code.tar.gz\n").encode():
+        raise ValueError("archive digest mismatch")
+    if metadata == "--offline":
+        return
+    info = json.loads(Path(metadata).read_bytes())
+    if (not isinstance(info, dict) or info.get("tag_name") != version or info.get("draft") is not False
+            or info.get("prerelease") is not False or info.get("immutable") is not True):
+        raise ValueError("unconfirmed immutable release")
+    assets = info.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(item, dict) for item in assets):
+        raise ValueError("invalid assets")
+    for suffix in ("", ".sha256", ".minisig"):
+        asset, = [a for a in assets if a.get("name") == "code.tar.gz" + suffix]
+        local = hashlib.sha256(Path(str(path) + suffix).read_bytes()).hexdigest()
+        if asset.get("state") != "uploaded" or asset.get("digest") != "sha256:" + local:
+            raise ValueError("release asset mismatch")
+
+
+def read_package(path, version, public_key=None):
     files = {}
     total = 0
     with tarfile.open(path, "r:gz") as archive:
@@ -46,12 +72,21 @@ def read_package(path, version):
             files[name] = archive.extractfile(member).read()
     if not REQUIRED.issubset(files) or re.findall(rb"(?m)^is_sh_ver=(.*)$", files["sing-box.sh"]) != [version.encode()]:
         raise ValueError("wrong script version")
-    if version == VERSION:
-        verifier = Path(__file__).read_bytes()
-        pin = hashlib.sha256(verifier).hexdigest().encode()
-        if (files.get("src/release.py") != verifier or code_digest(files) != CODE_SHA256 or
-                re.findall(rb"(?m)^verifier_sha256=(.*)$", files["install.sh"]) != [pin]):
-            raise ValueError("script payload changed")
+    # Bind the signed bytes to the requested tag, the current trust root and the
+    # bootstrap digest chain, including when the installed updater is older.
+    verifier = files["src/release.py"]
+    pin = hashlib.sha256(verifier).hexdigest().encode()
+    if (re.findall(rb"(?m)^script_version=(.*)$", files["install.sh"]) != [version.encode()]
+            or re.findall(rb'(?m)^VERSION = "(.*)"$', verifier) != [version.encode()]
+            or re.findall(rb'(?m)^CODE_SHA256 = "(.*)"$', verifier) != [code_digest(files).encode()]
+            or re.findall(rb"(?m)^verifier_sha256=(.*)$", files["install.sh"]) != [pin]
+            or (version == VERSION and verifier != Path(__file__).read_bytes())):
+        raise ValueError("script payload changed")
+    if public_key is not None:
+        if not re.fullmatch(r"RW[A-Za-z0-9+/]{54}", public_key) or any(
+                re.findall(rb"(?m)^release_pubkey=(.*)$", files[name]) != [public_key.encode()]
+                for name in ("install.sh", "src/download.sh")):
+            raise ValueError("different release key")
     return files
 
 
@@ -164,10 +199,11 @@ def list_backups(core_dir, caddy_bin):
 
 
 def main():
-    if sys.argv[1:2] == ["switch"]:
+    if sys.argv[1:2] in (["switch"], ["switch-core"]):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import upgrade
-        upgrade.main(Path(sys.argv[2]), Path(sys.argv[3]))
+        version = sys.argv[4] if sys.argv[1] == "switch-core" else None
+        upgrade.main(Path(sys.argv[2]), Path(sys.argv[3]), version)
         return
     if sys.argv[1:2] == ["backups"]:
         try:
@@ -180,8 +216,9 @@ def main():
         paths = [root / "install.sh", root / "sing-box.sh", *root.glob("src/*.sh"), *root.glob("src/*.py")]
         print(code_digest({path.relative_to(root).as_posix(): path.read_bytes() for path in paths}))
         return
-    archive, version, destination = sys.argv[1:]
-    files = read_package(archive, version)
+    archive, version, destination, metadata, public_key = sys.argv[1:]
+    verify_download(Path(archive), version, metadata)
+    files = read_package(archive, version, public_key)
     for name, data in files.items():
         path = Path(destination) / name
         path.parent.mkdir(parents=True, exist_ok=True)

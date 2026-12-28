@@ -1,4 +1,5 @@
 # Script releases lock the default binaries for both supported Linux platforms.
+release_pubkey=RWTjKMmaXnXh/Kbb96MatezEbUJGaE2N4q/6N1YVigGgaEy6Gj6YHuBu
 core_release=v1.14.11
 caddy_release=v2.11.9
 jq_release=jq-1.8.2
@@ -69,6 +70,27 @@ except (ValueError, KeyError, TypeError):
     [[ $latest_ver ]] || { warn "获取 $name 最新版本失败"; return 1; }
 }
 
+# Shared bootstrap in install.sh and src/download.sh. Use only a system
+# verifier or a pinned upstream binary in the private, temporary directory.
+verify_signed_archive() {
+    local file=$1 work=$2 offline=$3 tool arch sum
+    [[ $release_pubkey =~ ^RW[A-Za-z0-9+/]{54}$ && -s $file.minisig ]] || return 1
+    tool=$(type -P minisign) || {
+        [[ ! $offline ]] || { warn "本地安装需要预装 minisign"; return 1; }
+        case $is_arch in
+            amd64) arch=x86_64 ;;
+            arm64) arch=aarch64 ;;
+            *) return 1 ;;
+        esac
+        _wget --timeout=30 -q https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz -O "$work/minisign.tar.gz" || return 1
+        sum=$(sha256sum "$work/minisign.tar.gz") || return 1
+        [[ ${sum%% *} == a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d ]] || return 1
+        tool="$work/minisign"
+        tar -xOzf "$work/minisign.tar.gz" "minisign-linux/$arch/minisign" >"$tool" && chmod 700 "$tool" || return 1
+    }
+    "$tool" -V -q -P "$release_pubkey" -m "$file" -x "$file.minisig"
+}
+
 download_file() {
     _wget --timeout=30 -t 3 -c "$link" -O "$tmpfile" || {
         warn "下载 $name 失败，未替换现有文件"
@@ -87,14 +109,9 @@ download_validate_archive() {
 }
 
 download_restore() {
-    [[ $is_download_target ]] || return 1
+    [[ $is_download_kind == caddy && $is_download_target == "$is_caddy_bin" ]] || return 1
     if [[ $is_download_backup ]]; then
-        if [[ $is_download_kind == sh ]]; then
-            # switch_scripts already rolls a failed script upgrade back.
-            return 1
-        else
-            mv -f -- "$is_download_backup" "$is_download_target" || return 1
-        fi
+        mv -f -- "$is_download_backup" "$is_download_target" || return 1
     else
         rm -f -- "$is_download_target" || return 1
     fi
@@ -102,8 +119,8 @@ download_restore() {
 }
 
 update_restart_service() {
-    local service=$is_core
-    [[ $1 == caddy ]] && service=caddy
+    [[ $1 == caddy ]] || return 1
+    local service=caddy
     if [[ $is_systemd ]]; then
         systemctl restart "$service" || return 1
         sleep 1
@@ -154,20 +171,19 @@ download() {
         return 1
     fi
     if [[ $kind == sh ]]; then
-        local expected actual verifier
+        local verifier metadata="$tmpdir/release.json"
         verifier=${BASH_SOURCE[0]%/*}/release.py
-        expected=$(_wget --timeout=30 -qO- "$link.sha256") || expected=
-        actual=$(sha256sum "$tmpfile") || actual=
-        if [[ ! $expected =~ ^([a-fA-F0-9]{64})[[:blank:]]+\*?code\.tar\.gz$ || ${actual%% *} != "${BASH_REMATCH[1],,}" ]]; then
-            warn "脚本更新包 SHA256 校验失败，未更新脚本"
+        if ! _wget --timeout=30 -q "$link.minisig" -O "$tmpfile.minisig" ||
+                ! verify_signed_archive "$tmpfile" "$tmpdir" ""; then
+            warn "脚本包未通过 Minisign 验签，请检查签名、公钥和 minisign 程序"
             rm -rf -- "$tmpdir"; return 1
         fi
-        if ! verify_asset "$is_sh_repo" "$version" code.tar.gz "$tmpfile"; then
+        if ! _wget --timeout=30 -q "$link.sha256" -O "$tmpfile.sha256" ||
+                ! _wget --timeout=30 -q "https://api.github.com/repos/$is_sh_repo/releases/tags/$version" -O "$metadata" ||
+                ! python3 -I -B "$verifier" "$tmpfile" "$version" "$tmpdir/extracted" "$metadata" "$release_pubkey"; then
+            warn "无法确认脚本版本、不可变发布状态或 SHA256，未切换脚本"
             rm -rf -- "$tmpdir"; return 1
         fi
-        python3 -I "$verifier" "$tmpfile" "$version" "$tmpdir/extracted" || {
-            rm -rf -- "$tmpdir"; return 1;
-        }
     else
         local repository=$is_core_repo
         [[ $kind == caddy ]] && repository=$is_caddy_repo
@@ -184,19 +200,30 @@ download() {
         }
     fi
     case $kind in
-    core | caddy)
-        candidate=$tmpdir/extracted/$([[ $kind == core ]] && echo "$is_core" || echo caddy)
+    core)
+        # One locked transaction owns the switch, restart, health checks and
+        # rollback. Never let the generic download path overwrite the live core.
+        candidate="$tmpdir/extracted/$is_core"
+        if [[ $target != "$is_core_dir/bin/sing-box" || $is_sh_dir != "$is_core_dir/sh" ]]; then
+            warn "内核或管理脚本目录无效，未切换"
+            rm -rf -- "$tmpdir"; return 1
+        fi
+        if ! backup=$(python3 -I -B "${BASH_SOURCE[0]%/*}/release.py" switch-core "$candidate" "$is_sh_dir" "$version"); then
+            rm -rf -- "$tmpdir"; return 1
+        fi
+        is_download_target=$target
+        is_download_backup=$backup
+        rm -rf -- "$tmpdir"
+        return 0
+        ;;
+    caddy)
+        candidate="$tmpdir/extracted/caddy"
         if [[ ! -f $candidate ]] || ! chmod 755 "$candidate" || ! "$candidate" version >/dev/null; then
             warn "$name 程序验证失败，未替换现有文件"
             rm -rf -- "$tmpdir"
             return 1
         fi
-        if [[ $kind == core && -f $is_config_json ]]; then
-            "$candidate" check -c "$is_config_json" -C "$is_conf_dir" || {
-                warn "新内核不兼容现有配置，保留旧内核与节点"
-                rm -rf -- "$tmpdir"; return 1;
-            }
-        elif [[ $kind == caddy && -f $is_caddyfile ]]; then
+        if [[ -f $is_caddyfile ]]; then
             "$candidate" validate --config "$is_caddyfile" --adapter caddyfile || {
                 warn "新 Caddy 未通过现有配置检查，保留旧程序"
                 rm -rf -- "$tmpdir"; return 1;

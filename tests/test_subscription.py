@@ -467,6 +467,43 @@ class SubscriptionTests(unittest.TestCase):
         self.assertNotIn("server_ports", pending["sing-box.json"])
         self.assertNotIn("mport=", base64.b64decode(pending["v2rayn.txt"]).decode())
 
+    def test_hy2_ipv6_exports_only_verified_family_and_wildcard_listener(self):
+        path = self.args.conf_dir / "Hysteria2.json"
+        source = json.loads(path.read_text(encoding="utf8"))
+        listen = source["inbounds"][0]["listen_port"]
+        state_path = self.args.conf_dir.parent / "hy2-hopping/state.json"
+        state_path.parent.mkdir()
+        record = {"file": path.name, "index": 0, "port": listen, "start": 42000,
+                  "end": 44999, "enabled": True, "ipv6": True}
+        state = {"version": 1, "applied": False, "applied6": True, "nodes": {path.name + ":0": record}}
+        address = "2606:4700:4700::1111"
+        for enabled, applied6, bind in ((True, True, "::"), (False, True, "::"),
+                                       (True, False, "::"), (True, True, "0.0.0.0")):
+            expected = enabled and applied6 and bind == "::"
+            source["inbounds"][0]["listen"] = bind
+            path.write_text(json.dumps(source))
+            record["enabled"] = enabled
+            state["applied6"] = applied6
+            state_path.write_text(json.dumps(state))
+            outputs, _ = sub.render(self.args, dict(self.settings, server=address))
+            node = next(n for n in json.loads(outputs["sing-box.json"])["outbounds"] if n["type"] == "hysteria2")
+            self.assertEqual((node["server"], node["server_port"]), (address, listen))
+            self.assertEqual(node.get("server_ports"), ["42000:44999"] if expected else None)
+            self.assertEqual(node.get("hop_interval"), "30s" if expected else None)
+            proxy = next(n for n in json.loads(outputs["mihomo.yaml"])["proxies"] if n["type"] == "hysteria2")
+            self.assertEqual(proxy["server"], address)
+            self.assertEqual(proxy.get("ports"), "42000-44999" if expected else None)
+            self.assertEqual(proxy.get("hop-interval"), 30 if expected else None)
+            for client in ("v2rayn.txt", "shadowrocket.txt"):
+                uri = next(line for line in base64.b64decode(outputs[client]).decode().splitlines()
+                           if line.startswith("hysteria2://"))
+                self.assertIn(f"@[{address}]:{listen}?", uri)
+                self.assertEqual((urlsplit(uri).hostname, urlsplit(uri).port), (address, listen))
+                query = parse_qs(urlsplit(uri).query, keep_blank_values=True)
+                self.assertEqual(query.get("mport"), ["42000-44999"] if expected else None)
+                self.assertEqual(query["pinSHA256"], [proxy["fingerprint"]])
+                self.assertFalse({"insecure", "allowInsecure"} & query.keys())
+
     def test_corrupt_json_does_not_replace_previous_files(self):
         outputs, report = sub.render(self.args, self.settings)
         sub.write_outputs(self.args, self.settings, outputs, report)

@@ -68,8 +68,9 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=hhzz317318-web/sing-box
-script_version=v1.29
-verifier_sha256=b2e2772a1205010ce24714a2e190ad56719741479e37d0cc1dd871400c2868d6
+script_version=v1.30
+release_pubkey=RWTjKMmaXnXh/Kbb96MatezEbUJGaE2N4q/6N1YVigGgaEy6Gj6YHuBu
+verifier_sha256=fe368e332bbcf0e25296378071ead0180bc88671d862bca210a5601852f60ce7
 is_pkg="wget tar bash python3 ca-certificates openssl"
 subscription_auto=1
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
@@ -124,7 +125,7 @@ msg() {
 show_help() {
     echo -e "Usage: $0 [-f xxx | -l | -p xxx | -v xxx | -h]"
     echo -e "  -f, --core-file <path>          自定义 $is_core_name 文件路径, e.g., -f /root/$is_core-linux-amd64.tar.gz"
-    echo -e "  -l, --local-install             本地获取安装脚本, 使用当前目录"
+    echo -e "  -l, --local-install             使用当前目录的签名发布包、签名和校验文件"
     echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
     echo -e "  -v, --core-version <ver>        指定带官方 SHA256 的 $is_core_name 版本，例如 -v v1.14.11"
     echo -e "  --subscription                  启用公网 IP HTTPS 订阅（默认启用，自动识别 IP）"
@@ -166,33 +167,61 @@ install_pkg() {
     fi
 }
 
-# This installer always uses the corresponding script release. Verify the
-# standalone checker before executing it, even when both release assets agree.
+# The fixed installer digest authenticates this key. Never load a key from the download.
 stage_scripts() {
-    local stage="$tmpdir/staged" link expected actual checker="$tmpdir/checker.py" extra_file script_file
+    local stage="$tmpdir/staged" link checker="$tmpdir/checker.py" actual metadata="$tmpdir/release.json"
+    local script_file suffix
     mkdir -p "$stage" || return 1
+    link="https://github.com/$is_sh_repo/releases/download/$script_version/code.tar.gz"
+    for suffix in '' .minisig .sha256; do
+        if [[ $local_install ]]; then
+            cp -- "$PWD/code.tar.gz$suffix" "$tmpsh$suffix" || return 1
+        else
+            _wget --timeout=30 -t 3 -q "$link$suffix" -O "$tmpsh$suffix" || return 1
+        fi
+    done
+    # No tar parser, Python from the archive, or live installation before authentication.
+    verify_signed_archive "$tmpsh" "$tmpdir" "$local_install" || {
+        msg err "脚本包 Minisign 验签失败，未解压"; return 1;
+    }
     if [[ $local_install ]]; then
-        cp -a "$PWD/install.sh" "$PWD/sing-box.sh" "$PWD/src" "$stage/" || return 1
-        for extra_file in LICENSE README.md docs; do
-            [[ ! -e $PWD/$extra_file ]] || cp -a "$PWD/$extra_file" "$stage/" || return 1
-        done
+        metadata=--offline
     else
-        link="https://github.com/$is_sh_repo/releases/download/$script_version/code.tar.gz"
-        _wget --timeout=30 -t 3 -q "$link" -O "$tmpsh" || return 1
-        expected=$(_wget --timeout=30 -qO- "$link.sha256") || return 1
-        actual=$(sha256sum "$tmpsh") || return 1
-        [[ $expected =~ ^([a-fA-F0-9]{64})[[:blank:]]+\*?code\.tar\.gz$ && ${actual%% *} == "${BASH_REMATCH[1],,}" ]] || return 1
-        tar -xOzf "$tmpsh" src/release.py >"$checker" || return 1
-        actual=$(sha256sum "$checker") || return 1
-        [[ ${actual%% *} == "$verifier_sha256" ]] || return 1
-        python3 -I "$checker" "$tmpsh" "$script_version" "$stage" || return 1
+        _wget --timeout=30 -q "https://api.github.com/repos/$is_sh_repo/releases/tags/$script_version" -O "$metadata" || {
+            msg err "无法确认 GitHub 不可变发布状态"; return 1;
+        }
     fi
+    tar -xOzf "$tmpsh" src/release.py >"$checker" || return 1
+    actual=$(sha256sum "$checker") || return 1
+    [[ ${actual%% *} == "$verifier_sha256" ]] || return 1
+    python3 -I -B "$checker" "$tmpsh" "$script_version" "$stage" "$metadata" "$release_pubkey" || return 1
     for script_file in src/release.py src/upgrade.py src/download.sh src/init.sh src/core.sh src/subscription.py src/config_json.py src/hy2_hopping.py sing-box.sh; do
         [[ -f $stage/$script_file ]] || return 1
     done
     for script_file in "$stage"/*.sh "$stage"/src/*.sh; do
         bash -n "$script_file" || return 1
     done
+}
+
+# Shared bootstrap in install.sh and src/download.sh. Use only a system
+# verifier or a pinned upstream binary in the private, temporary directory.
+verify_signed_archive() {
+    local file=$1 work=$2 offline=$3 tool arch sum
+    [[ $release_pubkey =~ ^RW[A-Za-z0-9+/]{54}$ && -s $file.minisig ]] || return 1
+    tool=$(type -P minisign) || {
+        [[ ! $offline ]] || { warn "本地安装需要预装 minisign"; return 1; }
+        case $is_arch in
+            amd64) arch=x86_64 ;;
+            arm64) arch=aarch64 ;;
+            *) return 1 ;;
+        esac
+        _wget --timeout=30 -q https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz -O "$work/minisign.tar.gz" || return 1
+        sum=$(sha256sum "$work/minisign.tar.gz") || return 1
+        [[ ${sum%% *} == a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d ]] || return 1
+        tool="$work/minisign"
+        tar -xOzf "$work/minisign.tar.gz" "minisign-linux/$arch/minisign" >"$tool" && chmod 700 "$tool" || return 1
+    }
+    "$tool" -V -q -P "$release_pubkey" -m "$file" -x "$file.minisig"
 }
 
 # Use only the already verified release for the binary pins and URL versions.
@@ -318,7 +347,9 @@ exit_and_del_tmpdir() {
 # main
 main() {
 
+    local local_install=
     [[ $# -gt 0 ]] && pass_args "$@"
+    [[ $release_pubkey =~ ^RW[A-Za-z0-9+/]{54}$ ]] || { msg err "此构建未配置发布公钥，已停止"; exit_and_del_tmpdir; }
     if [[ $upgrade_script ]]; then
         [[ -d $is_sh_dir && -d $is_conf_dir && -f $is_core_bin ]] || err "未找到可迁移的现有安装"
         [[ $is_core_file || $is_core_ver ]] && err "脚本迁移不能与内核选项同时使用"
